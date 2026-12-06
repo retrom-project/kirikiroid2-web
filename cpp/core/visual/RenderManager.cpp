@@ -10,6 +10,7 @@ typedef cocos2d::Texture2D::PixelFormat CCPixelFormat;
 #include <memory>
 #include "ThreadIntf.h"
 #include "argb.h"
+#include "SimdResizeRGBA.h"
 #ifndef KRKR2_NO_FFMPEG
 extern "C" {
 #include <stdint.h>
@@ -1796,6 +1797,8 @@ public:
             ? sizeof(tjs_uint8)
             : sizeof(tjs_uint32);
         w *= pixelsize;
+        if(h <= 0 || w <= 0)
+            return;
         if(backwardCopy) {
             for(tjs_int y = h - 1; y >= 0; --y) {
                 memmove((tjs_uint8 *)dst->GetScanLineForWrite(dy + y) +
@@ -3423,10 +3426,27 @@ public:
             //  TODO multithreaded
             sws_scale(img_convert_ctx, &sdata, &spitch, 0, sh, &ddata, &dpitch);
 #elif !defined(KRKR2_NO_OPENCV)
+#if defined(__wasm_simd128__)
+            if(StretchType == stNearest) {
+                tvp_simd::ResizeNearestRGBA(sdata, spitch, sw, sh, ddata,
+                                            dpitch, dw, dh);
+            } else if(StretchType == stLinear ||
+                      (StretchType == stFastLinear && dw * 2 >= sw &&
+                       dh * 2 >= sh)) {
+                tvp_simd::ResizeLinearRGBA(sdata, spitch, sw, sh, ddata, dpitch,
+                                           dw, dh);
+            } else {
+                cv::Size dsize(dw, dh);
+                cv::Mat src_img(sh, sw, CV_8UC4, (void *)sdata, spitch);
+                cv::Mat dst_img(dh, dw, CV_8UC4, (void *)ddata, dpitch);
+                cv::resize(src_img, dst_img, dsize, 0, 0, cvFlags[StretchType]);
+            }
+#else
             cv::Size dsize(dw, dh);
             cv::Mat src_img(sh, sw, CV_8UC4, (void *)sdata, spitch);
             cv::Mat dst_img(dh, dw, CV_8UC4, (void *)ddata, dpitch);
             cv::resize(src_img, dst_img, dsize, 0, 0, cvFlags[StretchType]);
+#endif
 #else
             for (int dy = 0; dy < dh; ++dy) {
                 int sy = dy * sh / dh;

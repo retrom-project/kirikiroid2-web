@@ -31,8 +31,22 @@ struct iTVPTexture2D {
     int GetWidth() const { return width; }
     int GetHeight() const { return height; }
     TVPTextureFormat::e GetFormat() const { return format; }
-    void *GetScanLineForWrite(int y) { return pixels.data() + y * width * bytesPerPixel; }
-    const void *GetScanLineForRead(int y) const { return pixels.data() + y * width * bytesPerPixel; }
+    virtual void *GetScanLineForWrite(int y) { return pixels.data() + y * width * bytesPerPixel; }
+    virtual const void *GetScanLineForRead(int y) const { return pixels.data() + y * width * bytesPerPixel; }
+};
+struct NonContiguousHalfTexture2D : iTVPTexture2D {
+    std::vector<std::unique_ptr<tjs_uint8[]>> rows;
+    NonContiguousHalfTexture2D(int w, int h, const std::vector<tjs_uint8> &src) :
+        iTVPTexture2D(w, h, TVPTextureFormat::RGBA) {
+        const int halfH = (h + 1) / 2;
+        const std::size_t rowBytes = static_cast<std::size_t>(w) * 4u;
+        for(int r = 0; r < halfH; ++r) {
+            auto buf = std::make_unique<tjs_uint8[]>(rowBytes);
+            std::memcpy(buf.get(), src.data() + static_cast<std::size_t>(r * 2) * rowBytes, rowBytes);
+            rows.push_back(std::move(buf));
+        }
+    }
+    const void *GetScanLineForRead(int y) const override { return rows[y / 2].get(); }
 };
 struct tTVPSoftwareTexture2D : iTVPTexture2D {
     tTVPSoftwareTexture2D(iTVPTexture2D *source, int w, int h) :
@@ -102,6 +116,24 @@ int main(int argc, char **argv) {
                                   flipped, nullptr, flipped);
                     assert(destination->pixels == original);
                 }
+            }
+        }
+    }
+    // Non-contiguous scanlines (mirrors tTVPSoftwareTexture2D_half::GetScanLineForRead)
+    // must be copied row-by-row for both even and odd source top coordinates.
+    {
+        NonContiguousHalfTexture2D halfSrc(width, height, rgba);
+        for(int sy : {0, 1, 3}) {
+            const int copyH = std::min(16, height - sy);
+            iTVPTexture2D dst(width, height, TVPTextureFormat::RGBA);
+            const tTVPRect srcRect{4, sy, width - 4, sy + copyH};
+            const tTVPRect dstRect{2, 5, 2 + srcRect.get_width(), 5 + copyH};
+            copy.DoRender(&dst, dstRect, &dst, dstRect, &halfSrc, srcRect, nullptr, srcRect);
+            const std::size_t rowBytes = static_cast<std::size_t>(srcRect.get_width()) * 4u;
+            for(int y = 0; y < copyH; ++y) {
+                const auto *expRow = static_cast<const tjs_uint8 *>(halfSrc.GetScanLineForRead(sy + y)) + 4 * 4;
+                const auto *gotRow = static_cast<const tjs_uint8 *>(dst.GetScanLineForRead(5 + y)) + 2 * 4;
+                assert(std::memcmp(expRow, gotRow, rowBytes) == 0);
             }
         }
     }

@@ -18,6 +18,9 @@
 #include <set>
 #include <utility>
 #include <vector>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #include "DrawDevice.h"
 #include "DrawDeviceD3DIntf.h"
@@ -173,6 +176,37 @@ D3DLayerObject *GetD3DLayerObject(iTJSDispatch2 *object) {
     return static_cast<D3DLayerObjectNativeInstance *>(native)->Get();
 }
 
+    bool GetVisibleProperty(iTJSDispatch2 *object);
+
+    bool IsRectFullyOpaqueRGBA(const void *pixels, tjs_int pitch,
+                               const tTVPRect &rc) {
+        if(!pixels || pitch <= 0)
+            return false;
+        const auto *base = static_cast<const uint8_t *>(pixels);
+        const tjs_int w = rc.right - rc.left;
+        for(tjs_int y = rc.top; y < rc.bottom; ++y) {
+            const auto *row = reinterpret_cast<const uint32_t *>(
+                base + static_cast<size_t>(y) * static_cast<size_t>(pitch) +
+                static_cast<size_t>(rc.left) * 4u);
+            tjs_int x = 0;
+#if defined(__wasm_simd128__)
+            const v128_t alphaMask =
+                wasm_i32x4_splat(static_cast<int32_t>(0xFF000000u));
+            for(; x + 4 <= w; x += 4) {
+                const v128_t v = wasm_v128_load(row + x);
+                if(!wasm_i32x4_all_true(
+                       wasm_i32x4_eq(wasm_v128_and(v, alphaMask), alphaMask)))
+                    return false;
+            }
+#endif
+            for(; x < w; ++x) {
+                if((row[x] & 0xFF000000u) != 0xFF000000u)
+                    return false;
+            }
+        }
+        return true;
+    }
+
 bool GetVisibleProperty(iTJSDispatch2 *object) {
     if(!object)
         return false;
@@ -309,7 +343,40 @@ protected:
                                       DrawDeviceObjectBase *root);
     virtual ~DrawDeviceObjectBasePrimary_guess();
 
+public:
+    struct CompositeItemSnapshot {
+        const D3DLayerObject *Item;
+        const iTVPBaseBitmap *DrawBuffer;
+        const void *Pixels;
+        tjs_int Pitch;
+        tjs_uint Width;
+        tjs_uint Height;
+        tjs_int Type;
+        tjs_int Opacity;
+        tjs_int OffsetX;
+        tjs_int OffsetY;
+        uint64_t TextureVersion;
+        bool operator==(const CompositeItemSnapshot &o) const {
+            return Item == o.Item && DrawBuffer == o.DrawBuffer &&
+                Pixels == o.Pixels && Pitch == o.Pitch &&
+                Width == o.Width && Height == o.Height &&
+                Type == o.Type && Opacity == o.Opacity &&
+                OffsetX == o.OffsetX && OffsetY == o.OffsetY &&
+                TextureVersion == o.TextureVersion;
+        }
+    };
+
+protected:
+    std::vector<CompositeItemSnapshot> LastCompositeItems;
+    std::vector<CompositeItemSnapshot> CurrentCompositeItems;
+    iTVPTexture2D *LastCompositeTarget = nullptr;
+    float LastCompositeOffsetX = 0.0f;
+    float LastCompositeOffsetY = 0.0f;
+    bool LastCompositeValid = false;
+
     void ReleaseTargets() {
+        LastCompositeValid = false;
+        LastCompositeTarget = nullptr;
         if(FrontTarget) {
             FrontTarget->Release();
             FrontTarget = nullptr;
@@ -348,6 +415,7 @@ class DrawDeviceObjectBase : public DrawDeviceObjectBasePrimary_guess,
         for(auto it = range.first; it != range.second; ++it) {
             if(*it == object) {
                 FrontItems.erase(it);
+                LastCompositeValid = false;
                 return true;
             }
         }
@@ -471,6 +539,7 @@ public:
                 object->OnParentHasParent();
             FrontItems.insert(object);
             BackItems.insert(object);
+            LastCompositeValid = false;
         }
         // The call is unconditional, including add(non-object).  The concrete
         // reference root currently inherits the primary base's no-op body.
@@ -845,6 +914,7 @@ void D3DLayerObject::setFrontIndex(tjs_int value) {
     Parent->EraseFront(this);
     FrontIndex = value;
     Parent->FrontItems.insert(this);
+    Parent->LastCompositeValid = false;
 }
 
 void D3DLayerObject::setBackIndex(tjs_int value) {
@@ -888,6 +958,7 @@ bool D3DLayerObject::OnUpdate(tjs_int, const tTJSVariant &state) {
 
 class DrawDeviceManagerItem : public D3DLayerObject {
     friend class DrawDeviceObjectBase;
+    friend class SoftwareDrawDeviceManagerItem_guess;
 
     iTVPLayerManager *Manager;
     tTJSNI_BaseLayer *PrimaryLayer;
@@ -946,6 +1017,8 @@ public:
 
     bool IsVisible() override { return GetVisibleProperty(PrimaryOwner); }
     bool TransformPoint(float &, float &) const override { return false; }
+    virtual void MarkDirtyRect(const tTVPRect &) {}
+    virtual void MarkDirtyFull() {}
 
     void Draw(const D3DPoint_guess &) override {
         DrawDeviceObjectBase *owner = GetParent();
@@ -1022,6 +1095,12 @@ void DrawDeviceObjectBase::getPrimaryLayerBitmap(
 class SoftwareDrawDeviceManagerItem_guess final
     : public DrawDeviceManagerItem {
     iTVPTexture2D *SoftwareTexture = nullptr;
+    const void *LastSourcePixels = nullptr;
+    uint64_t TextureVersion = 0;
+    bool DirtyFull = true;
+    static constexpr size_t MaxDirtyRects = 8;
+    tTVPRect DirtyRects[MaxDirtyRects];
+    size_t DirtyRectCount = 0;
 
 protected:
     iTVPTexture2D *GetDrawTexture_guess(iTVPBaseBitmap *bitmap) override {
@@ -1036,10 +1115,74 @@ protected:
 
         if(SoftwareTexture && SoftwareTexture->GetWidth() == width &&
            SoftwareTexture->GetHeight() == height) {
-            SoftwareTexture->Update(
-                pixels, TVPTextureFormat::RGBA, pitch,
-                tTVPRect(0, 0, pitch / 4,
-                         static_cast<tjs_int>(height)));
+            if(pixels != LastSourcePixels || pitch <= 0) {
+                DirtyFull = true;
+                LastSourcePixels = pixels;
+            }
+            if(DirtyFull) {
+                SoftwareTexture->Update(
+                    pixels, TVPTextureFormat::RGBA, pitch,
+                    tTVPRect(0, 0, static_cast<tjs_int>(width),
+                             static_cast<tjs_int>(height)));
+                DirtyFull = false;
+                DirtyRectCount = 0;
+                ++TextureVersion;
+            } else if(DirtyRectCount > 0) {
+                const auto *basePixels = static_cast<const tjs_uint8 *>(pixels);
+                const tjs_int maxW = static_cast<tjs_int>(width);
+                const tjs_int maxH = static_cast<tjs_int>(height);
+                uint64_t totalDirtyArea = 0;
+                tTVPRect bounds(maxW, maxH, 0, 0);
+                size_t validCount = 0;
+                for(size_t i = 0; i < DirtyRectCount; ++i) {
+                    tTVPRect rc = DirtyRects[i];
+                    if(rc.left < 0)
+                        rc.left = 0;
+                    if(rc.top < 0)
+                        rc.top = 0;
+                    if(rc.right > maxW)
+                        rc.right = maxW;
+                    if(rc.bottom > maxH)
+                        rc.bottom = maxH;
+                    if(rc.left >= rc.right || rc.top >= rc.bottom)
+                        continue;
+                    DirtyRects[validCount++] = rc;
+                    totalDirtyArea +=
+                        static_cast<uint64_t>(rc.right - rc.left) *
+                        static_cast<uint64_t>(rc.bottom - rc.top);
+                    if(rc.left < bounds.left)
+                        bounds.left = rc.left;
+                    if(rc.top < bounds.top)
+                        bounds.top = rc.top;
+                    if(rc.right > bounds.right)
+                        bounds.right = rc.right;
+                    if(rc.bottom > bounds.bottom)
+                        bounds.bottom = rc.bottom;
+                }
+                const uint64_t fullArea =
+                    static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+                if(validCount > 1 && totalDirtyArea * 10u >= fullArea * 6u) {
+                    const void *subPixels = basePixels +
+                        static_cast<size_t>(bounds.top) *
+                            static_cast<size_t>(pitch) +
+                        static_cast<size_t>(bounds.left) * 4u;
+                    SoftwareTexture->Update(
+                        subPixels, TVPTextureFormat::RGBA, pitch, bounds);
+                } else {
+                    for(size_t i = 0; i < validCount; ++i) {
+                        const tTVPRect &rc = DirtyRects[i];
+                        const void *subPixels = basePixels +
+                            static_cast<size_t>(rc.top) *
+                                static_cast<size_t>(pitch) +
+                            static_cast<size_t>(rc.left) * 4u;
+                        SoftwareTexture->Update(
+                            subPixels, TVPTextureFormat::RGBA, pitch, rc);
+                    }
+                }
+                DirtyRectCount = 0;
+                if(validCount > 0)
+                    ++TextureVersion;
+            }
             return SoftwareTexture;
         }
 
@@ -1050,10 +1193,195 @@ protected:
         // member, matching the reference's non-transactional cache boundary.
         SoftwareTexture = renderManager->CreateTexture2D(
             pixels, pitch, width, height, TVPTextureFormat::RGBA, 0);
+        LastSourcePixels = pixels;
+        DirtyFull = false;
+        DirtyRectCount = 0;
+        ++TextureVersion;
         return SoftwareTexture;
     }
 
 public:
+    uint64_t GetTextureVersion() const { return TextureVersion; }
+
+    bool TrySnapshotClean(DrawDeviceObjectBasePrimary_guess::CompositeItemSnapshot &out) const {
+        iTVPBaseBitmap *drawBuffer = Manager->GetDrawBuffer();
+        if(!drawBuffer) {
+            out = {this, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, TextureVersion};
+            return true;
+        }
+        ncbPropAccessor properties(PrimaryOwner);
+        const tjs_int type = properties.getIntValue(TJS_W("type"), 0);
+        const tjs_int opacity = properties.getIntValue(TJS_W("drawOpacity"), 255);
+        const tjs_int offsetX = properties.getIntValue(TJS_W("offsetX"), 0);
+        const tjs_int offsetY = properties.getIntValue(TJS_W("offsetY"), 0);
+        if(!GetD3DRenderManager()->GetRenderMethod(opacity, true, type)) {
+            out = {this, nullptr, nullptr, 0, 0, 0, type, opacity, offsetX, offsetY,
+                   TextureVersion};
+            return true;
+        }
+        if(!SoftwareTexture || DirtyFull || DirtyRectCount > 0)
+            return false;
+        iTVPTexture2D *source = drawBuffer->GetTexture();
+        const void *pixels = source ? source->GetPixelData() : nullptr;
+        const tjs_int pitch = source ? source->GetPitch() : 0;
+        const tjs_uint width = drawBuffer->GetWidth();
+        const tjs_uint height = drawBuffer->GetHeight();
+        if(SoftwareTexture->GetWidth() != width ||
+           SoftwareTexture->GetHeight() != height || pixels != LastSourcePixels)
+            return false;
+        out = {
+            this,
+            drawBuffer,
+            pixels,
+            pitch,
+            width,
+            height,
+            type,
+            opacity,
+            offsetX,
+            offsetY,
+            TextureVersion,
+        };
+        return true;
+    }
+
+    bool TryPreparePartialComposite(
+        const DrawDeviceObjectBasePrimary_guess::CompositeItemSnapshot &prev,
+        tTVPRect &unionDirty, bool &hasDirty) const {
+        if(prev.Item != this)
+            return false;
+        iTVPBaseBitmap *drawBuffer = Manager->GetDrawBuffer();
+        if(!drawBuffer)
+            return prev.DrawBuffer == nullptr;
+        ncbPropAccessor properties(PrimaryOwner);
+        const tjs_int type = properties.getIntValue(TJS_W("type"), 0);
+        const tjs_int opacity = properties.getIntValue(TJS_W("drawOpacity"), 255);
+        const tjs_int offsetX = properties.getIntValue(TJS_W("offsetX"), 0);
+        const tjs_int offsetY = properties.getIntValue(TJS_W("offsetY"), 0);
+        if(!GetD3DRenderManager()->GetRenderMethod(opacity, true, type)) {
+            return prev.DrawBuffer == nullptr && prev.Type == type &&
+                prev.Opacity == opacity && prev.OffsetX == offsetX &&
+                prev.OffsetY == offsetY;
+        }
+        if(prev.DrawBuffer != drawBuffer || !SoftwareTexture || DirtyFull ||
+           TextureVersion != prev.TextureVersion)
+            return false;
+        if(offsetX != 0 || offsetY != 0 || prev.OffsetX != 0 ||
+           prev.OffsetY != 0 || type != prev.Type || opacity != prev.Opacity)
+            return false;
+        iTVPTexture2D *source = drawBuffer->GetTexture();
+        const void *pixels = source ? source->GetPixelData() : nullptr;
+        const tjs_int pitch = source ? source->GetPitch() : 0;
+        const tjs_uint width = drawBuffer->GetWidth();
+        const tjs_uint height = drawBuffer->GetHeight();
+        if(SoftwareTexture->GetWidth() != width ||
+           SoftwareTexture->GetHeight() != height ||
+           pixels != LastSourcePixels || pixels != prev.Pixels ||
+           pitch != prev.Pitch ||
+           width != prev.Width || height != prev.Height)
+            return false;
+        const tjs_int maxW = static_cast<tjs_int>(width);
+        const tjs_int maxH = static_cast<tjs_int>(height);
+        for(size_t i = 0; i < DirtyRectCount; ++i) {
+            tTVPRect rc = DirtyRects[i];
+            if(rc.left < 0)
+                rc.left = 0;
+            if(rc.top < 0)
+                rc.top = 0;
+            if(rc.right > maxW)
+                rc.right = maxW;
+            if(rc.bottom > maxH)
+                rc.bottom = maxH;
+            if(rc.left >= rc.right || rc.top >= rc.bottom)
+                continue;
+            if(!hasDirty) {
+                unionDirty = rc;
+                hasDirty = true;
+            } else {
+                if(rc.left < unionDirty.left)
+                    unionDirty.left = rc.left;
+                if(rc.top < unionDirty.top)
+                    unionDirty.top = rc.top;
+                if(rc.right > unionDirty.right)
+                    unionDirty.right = rc.right;
+                if(rc.bottom > unionDirty.bottom)
+                    unionDirty.bottom = rc.bottom;
+            }
+        }
+        return true;
+    }
+
+    void DrawClipped(const tTVPRect &clipRect) {
+        iTVPTexture2D *target = GetParentDrawTarget();
+        if(!target)
+            return;
+        iTVPBaseBitmap *drawBuffer = Manager->GetDrawBuffer();
+        if(!drawBuffer)
+            return;
+        ncbPropAccessor properties(PrimaryOwner);
+        const tjs_int type = properties.getIntValue(TJS_W("type"), 0);
+        const tjs_int opacity = properties.getIntValue(TJS_W("drawOpacity"), 255);
+        auto *renderManager = GetD3DRenderManager();
+        iTVPRenderMethod *method =
+            renderManager->GetRenderMethod(opacity, true, type);
+        if(!method)
+            return;
+        const tjs_int sourceWidth = static_cast<tjs_int>(drawBuffer->GetWidth());
+        const tjs_int sourceHeight = static_cast<tjs_int>(drawBuffer->GetHeight());
+        iTVPTexture2D *source = GetDrawTexture_guess(drawBuffer);
+        tTVPRect subRect = clipRect;
+        if(subRect.left < 0)
+            subRect.left = 0;
+        if(subRect.top < 0)
+            subRect.top = 0;
+        if(subRect.right > sourceWidth)
+            subRect.right = sourceWidth;
+        if(subRect.bottom > sourceHeight)
+            subRect.bottom = sourceHeight;
+        if(subRect.left >= subRect.right || subRect.top >= subRect.bottom)
+            return;
+        std::pair<iTVPTexture2D *, tTVPRect> textures[] = {
+            {source, subRect}};
+        renderManager->OperateRect(
+            method, target, target, subRect,
+            tRenderTexRectArray(textures));
+    }
+    void MarkDirtyFull() override {
+        DirtyFull = true;
+        DirtyRectCount = 0;
+    }
+
+    void MarkDirtyRect(const tTVPRect &rect) override {
+        if(DirtyFull || rect.left >= rect.right || rect.top >= rect.bottom)
+            return;
+        if(DirtyRectCount < MaxDirtyRects) {
+            DirtyRects[DirtyRectCount++] = rect;
+            return;
+        }
+        // Coalesce into a single bounding box when update regions fragment.
+        tTVPRect bounds = DirtyRects[0];
+        for(size_t i = 1; i < DirtyRectCount; ++i) {
+            if(DirtyRects[i].left < bounds.left)
+                bounds.left = DirtyRects[i].left;
+            if(DirtyRects[i].top < bounds.top)
+                bounds.top = DirtyRects[i].top;
+            if(DirtyRects[i].right > bounds.right)
+                bounds.right = DirtyRects[i].right;
+            if(DirtyRects[i].bottom > bounds.bottom)
+                bounds.bottom = DirtyRects[i].bottom;
+        }
+        if(rect.left < bounds.left)
+            bounds.left = rect.left;
+        if(rect.top < bounds.top)
+            bounds.top = rect.top;
+        if(rect.right > bounds.right)
+            bounds.right = rect.right;
+        if(rect.bottom > bounds.bottom)
+            bounds.bottom = rect.bottom;
+        DirtyRects[0] = bounds;
+        DirtyRectCount = 1;
+    }
+
     SoftwareDrawDeviceManagerItem_guess(DrawDeviceObjectBase *owner,
                                         iTVPLayerManager *manager)
         : DrawDeviceManagerItem(owner, manager) {}
@@ -1112,6 +1440,7 @@ void DrawDeviceObjectBase::Show() {
         renderManager->GetRenderMethod("FillARGB");
     static const int fillColorId = fillMethod->EnumParameterID("color");
     if(TransitionActive) {
+        LastCompositeValid = false;
         fillMethod->SetParameterColor4B(fillColorId, ClearColor);
         const tTVPRect fillRect(
             0, 0, static_cast<tjs_int>(FrontTarget->GetWidth()),
@@ -1154,11 +1483,194 @@ void DrawDeviceObjectBase::Show() {
                 tRenderTexRectArray(textures));
         }
     } else {
-        CurrentTarget = BackTarget;
-        const D3DPoint_guess offset{OffsetX, OffsetY};
-        for(D3DLayerObject *item : FrontItems) {
-            if(item->IsVisible() && (item->getDrawPlane() & 1) != 0)
-                item->Draw(offset);
+        auto snapshotD3DLayer =
+            [](const D3DLayer *d3dLayer, CompositeItemSnapshot &out) -> bool {
+            uint64_t hash = 14695981039346656037ULL;
+            auto mix64 = [&](uint64_t v) {
+                hash ^= v;
+                hash *= 1099511628211ULL;
+            };
+            for(D3DLayerListener *listener : d3dLayer->Listeners) {
+                if(listener->IsDrawNoOp()) {
+                    mix64(0x9E3779B97F4A7C15ULL);
+                    continue;
+                }
+                uint64_t listenerHash = 0;
+                if(listener->TrySnapshotStatic(listenerHash)) {
+                    mix64(listenerHash ^ 0xA5A5A5A5A5A5A5A5ULL);
+                    continue;
+                }
+                return false;
+            }
+            out = {d3dLayer, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, hash};
+            return true;
+        };
+        auto collectCleanSnapshot =
+            [&](std::vector<CompositeItemSnapshot> &out) -> bool {
+            out.clear();
+            for(D3DLayerObject *item : FrontItems) {
+                if(!item->IsVisible() || (item->getDrawPlane() & 1) == 0)
+                    continue;
+                if(auto *swItem =
+                       dynamic_cast<SoftwareDrawDeviceManagerItem_guess *>(
+                           item)) {
+                    CompositeItemSnapshot snap;
+                    if(!swItem->TrySnapshotClean(snap))
+                        return false;
+                    out.push_back(snap);
+                    continue;
+                }
+                if(auto *d3dLayer = dynamic_cast<D3DLayer *>(item)) {
+                    CompositeItemSnapshot snap;
+                    if(!snapshotD3DLayer(d3dLayer, snap))
+                        return false;
+                    out.push_back(snap);
+                    continue;
+                }
+                return false;
+            }
+            return true;
+        };
+        bool skipComposite = false;
+        if(LastCompositeValid && LastCompositeTarget == BackTarget &&
+           LastCompositeOffsetX == OffsetX && LastCompositeOffsetY == OffsetY) {
+            if(collectCleanSnapshot(CurrentCompositeItems) &&
+               CurrentCompositeItems == LastCompositeItems) {
+                skipComposite = true;
+            } else if(!LastCompositeItems.empty()) {
+                // Fast Path 2: partial dirty-rect recomposite when all visible
+                // items match LastCompositeItems structurally and only small
+                // regions of software layer managers changed (e.g. blinking
+                // cursor, text typing, UI hover).
+                tTVPRect unionDirty(0, 0, 0, 0);
+                bool hasDirty = false;
+                bool canPartial = true;
+                size_t idx = 0;
+                for(D3DLayerObject *item : FrontItems) {
+                    if(!item->IsVisible() || (item->getDrawPlane() & 1) == 0)
+                        continue;
+                    if(idx >= LastCompositeItems.size()) {
+                        canPartial = false;
+                        break;
+                    }
+                    if(auto *swItem =
+                           dynamic_cast<SoftwareDrawDeviceManagerItem_guess *>(
+                               item)) {
+                        if(!swItem->TryPreparePartialComposite(
+                               LastCompositeItems[idx], unionDirty, hasDirty)) {
+                            canPartial = false;
+                            break;
+                        }
+                    } else if(auto *d3dLayer = dynamic_cast<D3DLayer *>(item)) {
+                        CompositeItemSnapshot snap;
+                        if(!snapshotD3DLayer(d3dLayer, snap) ||
+                           !(snap == LastCompositeItems[idx])) {
+                            canPartial = false;
+                            break;
+                        }
+                    } else {
+                        canPartial = false;
+                        break;
+                    }
+                    ++idx;
+                }
+                if(canPartial && idx == LastCompositeItems.size() && hasDirty) {
+                    const tjs_int targetW =
+                        static_cast<tjs_int>(BackTarget->GetWidth());
+                    const tjs_int targetH =
+                        static_cast<tjs_int>(BackTarget->GetHeight());
+                    if(unionDirty.left < 0)
+                        unionDirty.left = 0;
+                    if(unionDirty.top < 0)
+                        unionDirty.top = 0;
+                    if(unionDirty.right > targetW)
+                        unionDirty.right = targetW;
+                    if(unionDirty.bottom > targetH)
+                        unionDirty.bottom = targetH;
+                    if(unionDirty.left < unionDirty.right &&
+                       unionDirty.top < unionDirty.bottom) {
+                        const uint64_t dirtyArea =
+                            static_cast<uint64_t>(unionDirty.right -
+                                                  unionDirty.left) *
+                            static_cast<uint64_t>(unionDirty.bottom -
+                                                  unionDirty.top);
+                        const uint64_t fullArea =
+                            static_cast<uint64_t>(targetW) *
+                            static_cast<uint64_t>(targetH);
+                        bool hasOpaqueCoverage = false;
+                        for(const CompositeItemSnapshot &snap :
+                            LastCompositeItems) {
+                            if(!snap.DrawBuffer || snap.Opacity != 255 ||
+                               snap.OffsetX != 0 || snap.OffsetY != 0 ||
+                               static_cast<tjs_int>(snap.Width) <
+                                   unionDirty.right ||
+                               static_cast<tjs_int>(snap.Height) <
+                                   unionDirty.bottom)
+                                continue;
+                            if(snap.Type == bmCopy ||
+                               snap.Type == bmCopyOnAlpha ||
+                               snap.Type == bmCopyOnAddAlpha) {
+                                hasOpaqueCoverage = true;
+                                break;
+                            }
+                            if((snap.Type == bmAlpha ||
+                                snap.Type == bmAlphaOnAlpha ||
+                                snap.Type == bmAddAlpha ||
+                                snap.Type == bmAddAlphaOnAddAlpha ||
+                                snap.Type == bmAddAlphaOnAlpha ||
+                                snap.Type == bmAlphaOnAddAlpha ||
+                                snap.Type == bmPsNormal) &&
+                               IsRectFullyOpaqueRGBA(snap.Pixels, snap.Pitch,
+                                                     unionDirty)) {
+                                hasOpaqueCoverage = true;
+                                break;
+                            }
+                        }
+                        if(hasOpaqueCoverage && dirtyArea * 10u < fullArea * 6u) {
+                            LastCompositeValid = false;
+                            CurrentTarget = BackTarget;
+                            size_t drawIdx = 0;
+                            for(D3DLayerObject *item : FrontItems) {
+                                if(!item->IsVisible() ||
+                                   (item->getDrawPlane() & 1) == 0)
+                                    continue;
+                                if(auto *swItem = dynamic_cast<
+                                       SoftwareDrawDeviceManagerItem_guess *>(
+                                       item)) {
+                                    swItem->DrawClipped(unionDirty);
+                                    LastCompositeItems[drawIdx].TextureVersion =
+                                        swItem->GetTextureVersion();
+                                } else if(auto *d3dLayer =
+                                              dynamic_cast<D3DLayer *>(item)) {
+                                    for(D3DLayerListener *listener :
+                                        d3dLayer->Listeners) {
+                                        if(!listener->IsDrawNoOp())
+                                            listener->DrawClipped(BackTarget,
+                                                                  unionDirty);
+                                    }
+                                }
+                                ++drawIdx;
+                            }
+                            LastCompositeValid = true;
+                            skipComposite = true;
+                        }
+                    }
+                }
+            }
+        }
+        if(!skipComposite) {
+            CurrentTarget = BackTarget;
+            const D3DPoint_guess offset{OffsetX, OffsetY};
+            for(D3DLayerObject *item : FrontItems) {
+                if(item->IsVisible() && (item->getDrawPlane() & 1) != 0)
+                    item->Draw(offset);
+            }
+            const bool allCleanSoftware =
+                collectCleanSnapshot(LastCompositeItems);
+            LastCompositeValid = allCleanSoftware;
+            LastCompositeTarget = allCleanSoftware ? BackTarget : nullptr;
+            LastCompositeOffsetX = OffsetX;
+            LastCompositeOffsetY = OffsetY;
         }
     }
 
@@ -1204,6 +1716,7 @@ void DrawDeviceObjectBase::AddLayerManager(iTVPLayerManager *manager) {
 }
 
 void DrawDeviceObjectBase::RemoveLayerManager(iTVPLayerManager *manager) {
+    LastCompositeValid = false;
     // The data slot is the sole item authority and is cleared before invoking
     // the item's deleting destructor.  None of the four native Remove frames
     // has a rollback landing: a SetDrawDeviceData/delete failure leaves the
@@ -1224,9 +1737,14 @@ void DrawDeviceObjectBase::RemoveLayerManager(iTVPLayerManager *manager) {
 
 void DrawDeviceObjectBase::StartBitmapCompletion(
     iTVPLayerManager *manager) {
+    auto *item = static_cast<DrawDeviceManagerItem *>(
+        manager->GetDrawDeviceData());
     iTVPBaseBitmap *bitmap = manager->GetDrawBuffer();
-    if(!bitmap)
+    if(!bitmap) {
+        if(item)
+            item->MarkDirtyFull();
         return;
+    }
 
     iTVPRenderManager *renderManager = bitmap->GetRenderManager();
     static iTVPRenderMethod *method =
@@ -1245,11 +1763,16 @@ void DrawDeviceObjectBase::StartBitmapCompletion(
         while(iterator.Step()) {
             const tTVPRect rect = *iterator;
             if(target->GetWidth() < static_cast<tjs_uint>(rect.right) ||
-               target->GetHeight() < static_cast<tjs_uint>(rect.bottom))
+               target->GetHeight() < static_cast<tjs_uint>(rect.bottom)) {
+                if(item)
+                    item->MarkDirtyFull();
                 break;
+            }
             renderManager->OperateRect(
                 method, target, referenceTarget, rect,
                 tRenderTexRectArray());
+            if(item)
+                item->MarkDirtyRect(rect);
         }
     } else {
         const tTVPRect rect(
@@ -1570,7 +2093,55 @@ public:
 private:
     bool IsVisible() override { return false; }
 
-    void Draw(iTVPTexture2D *target) override {
+    bool IsDrawNoOp() const override {
+        return ImageRanges.empty() || !Image || !Image->GetTexture() ||
+            !GetD3DRenderManager()->GetRenderMethod(Opacity, true, BlendMode);
+    }
+
+    bool TrySnapshotStatic(uint64_t &outHash) const override {
+        if(!TVPIsSoftwareRenderManager() || !TransformLayer ||
+           !TransformLayer->HasParentForListener())
+            return false;
+        uint64_t h = 14695981039346656037ULL;
+        auto mixBytes = [&](const void *data, size_t len) {
+            const auto *p = static_cast<const uint8_t *>(data);
+            for(size_t i = 0; i < len; ++i) {
+                h ^= p[i];
+                h *= 1099511628211ULL;
+            }
+        };
+        const uintptr_t imgPtr = reinterpret_cast<uintptr_t>(Image);
+        const uintptr_t texPtr =
+            reinterpret_cast<uintptr_t>(Image ? Image->GetTexture() : nullptr);
+        mixBytes(&imgPtr, sizeof(imgPtr));
+        mixBytes(&texPtr, sizeof(texPtr));
+        mixBytes(&Opacity, sizeof(Opacity));
+        mixBytes(&BlendMode, sizeof(BlendMode));
+        const tjs_int stretchType = getStretchType();
+        const double bicubicParam = getBicubicParam();
+        mixBytes(&stretchType, sizeof(stretchType));
+        mixBytes(&bicubicParam, sizeof(bicubicParam));
+        mixBytes(&Scale, sizeof(Scale));
+        float matrix[16];
+        TransformLayer->CopyMatrixForListener(matrix);
+        float x = CoordX;
+        float y = CoordY;
+        TransformLayer->TransformPoint(x, y);
+        matrix[12] = x;
+        matrix[13] = y;
+        mixBytes(matrix, sizeof(matrix));
+        const size_t rangeCount = ImageRanges.size();
+        mixBytes(&rangeCount, sizeof(rangeCount));
+        if(rangeCount > 0)
+            mixBytes(ImageRanges.data(), rangeCount * sizeof(tTVPRect));
+        outHash = h;
+        return true;
+    }
+
+    void DrawInternal(iTVPTexture2D *target, const tTVPRect &clip) {
+        if(clip.left >= clip.right || clip.top >= clip.bottom ||
+           ImageRanges.empty())
+            return;
         iTVPRenderManager *manager = GetD3DRenderManager();
         iTVPRenderMethod *method =
             manager->GetRenderMethod(Opacity, true, BlendMode);
@@ -1606,13 +2177,33 @@ private:
         tRenderTexQuadArray::Element textures[] = {
             tRenderTexQuadArray::Element(Image->GetTexture(),
                                          sourcePoints.data())};
-        const tTVPRect clip(
-            0, 0, static_cast<tjs_int>(target->GetWidth()),
-            static_cast<tjs_int>(target->GetHeight()));
         manager->OperateTriangles(
             method, static_cast<int>(ImageRanges.size() * 2u),
             target, target, clip, destinationPoints.data(),
             tRenderTexQuadArray(textures));
+    }
+
+    void Draw(iTVPTexture2D *target) override {
+        const tTVPRect clip(
+            0, 0, static_cast<tjs_int>(target->GetWidth()),
+            static_cast<tjs_int>(target->GetHeight()));
+        DrawInternal(target, clip);
+    }
+
+    void DrawClipped(iTVPTexture2D *target,
+                     const tTVPRect &clipRect) override {
+        tTVPRect clip = clipRect;
+        if(clip.left < 0)
+            clip.left = 0;
+        if(clip.top < 0)
+            clip.top = 0;
+        const tjs_int maxW = static_cast<tjs_int>(target->GetWidth());
+        const tjs_int maxH = static_cast<tjs_int>(target->GetHeight());
+        if(clip.right > maxW)
+            clip.right = maxW;
+        if(clip.bottom > maxH)
+            clip.bottom = maxH;
+        DrawInternal(target, clip);
     }
 };
 

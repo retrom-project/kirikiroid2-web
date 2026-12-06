@@ -173,6 +173,13 @@ namespace motion {
         player().drawToTexture_guess(target, x, y);
     }
 
+    bool D3DEmotePlayer::IsDrawNoOp() const {
+        if(!_primaryObj) {
+            return true;
+        }
+        return player().isDrawNoOpForD3D_guess();
+    }
+
     // --- Properties ---
 
     void D3DEmotePlayer::setVisible(bool v) {

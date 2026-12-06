@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <list>
 
 #include "math/Mat4.h"
 #include "tjs.h"
 
+struct tTVPRect;
 class DrawDeviceObjectBase;
 class iTVPRenderManager;
 class iTVPTexture2D;
@@ -55,6 +57,18 @@ public:
     virtual ~D3DLayerListener();
     virtual bool IsVisible() = 0;                    // vtable +16
     virtual void Draw(iTVPTexture2D *target) = 0;    // vtable +24
+    // Non-mutating queries used by DrawDeviceD3D's clean/partial composite
+    // fast paths. Placed after Draw so existing vtable slots stay intact.
+    virtual bool IsDrawNoOp() const { return false; }
+    virtual bool TrySnapshotStatic(uint64_t &outHash) const {
+        (void)outHash;
+        return false;
+    }
+    virtual void DrawClipped(iTVPTexture2D *target,
+                             const tTVPRect &clipRect) {
+        (void)clipRect;
+        Draw(target);
+    }
 };
 
 class D3DLayerObject {
@@ -118,6 +132,7 @@ public:
 
     bool IsVisible() override { return Visible; }
     void setVisible(bool value) { Visible = value; }
+    bool HasParentForListener() const { return GetParent() != nullptr; }
     float GetScaleXForListener() const { return Matrix.m[0]; }
     void CopyMatrixForListener(float (&result)[16]) const;
 

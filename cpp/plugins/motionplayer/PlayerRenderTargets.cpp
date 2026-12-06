@@ -899,6 +899,40 @@ namespace motion {
         adaptor->renderFromPlayer_guess(this, mainList);
     }
 
+    bool Player::isDrawNoOpForD3D_guess() const {
+        if(!hasMotionContent() || _nodes.size() < 2) {
+            return true;
+        }
+        if(_findSourceResourceManager.Type() != tvtObject) {
+            return true;
+        }
+        iTJSDispatch2 *rmDispatch = _findSourceResourceManager.AsObjectNoAddRef();
+        if(!rmDispatch) {
+            return true;
+        }
+        auto *resourceManager =
+            ncbInstanceAdaptor<ResourceManager>::GetNativeInstance(rmDispatch);
+        if(!resourceManager) {
+            return true;
+        }
+        if(_findMotionContextVariant.Type() != tvtString) {
+            return false;
+        }
+        const ttstr motionContext =
+            static_cast<ttstr>(_findMotionContextVariant);
+        if(resourceManager->_loadedModules.find(motionContext) ==
+           resourceManager->_loadedModules.end()) {
+            return true;
+        }
+        for(size_t i = 1; i < _nodes.size(); ++i) {
+            const auto &node = _nodes[i];
+            if(node.accumulated.active || (!_preview && node.nodeType == 4)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Unlike the script-facing typed draw route, D3DLayer supplies the
     // compositor's current native texture and transformed origin directly; no
     // TJS Layer or D3DAdaptor is constructed.
