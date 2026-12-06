@@ -83,6 +83,32 @@ Explicit filters and non-Web builds keep the native flow above.
 
 A standalone native driver can validate existing original PSB inputs without
 linking the engine or creating game fixtures. The public repository PSB fixture
-is unencrypted version 2 and covers the unchanged path in CI. The encrypted path
-requires the existing private originals plus the real full-package browser
-probe. Private inputs must not be committed or fabricated.
+(`tests/test_files/emote/e-mote3.0バニラパジャマa.psb`) is PSB version 2 with
+`encrypt == 0` in the header and an OEM-seeded xorshift128-encrypted body
+`[offsetEncrypt, offsetChunkOffsets)` (correction: earlier note misclassified it
+as an unencrypted version 2 file because its header flag is 0).
+
+## Extension to encrypted PSB bodies (same Web DLL boundary)
+
+Older PC titles ship E-mote PSB v2 resources (`version == 2`, `encrypt == 0`,
+`offsetEncrypt == offsetNames == 0x28`) whose body `[offsetEncrypt,
+offsetChunkOffsets)` is encrypted with the exact same four-word xorshift128
+stream (`ResourceManager.cpp` seed-filter invoker above), while the Windows
+`emoteplayer.dll` / `emotedriver.dll` supplies the OEM seed internally without
+calling `Motion.ResourceManager.setEmotePSBDecryptSeed`. Because Web cannot load
+PC DLLs, these resources reach `PSBFile::Adopt` with `!filter`, causing
+`FindNameIndex_guess` to fail and throw `psb: undefined object key 'id' is
+referenced.`.
+
+Within the same bounded `#ifdef __EMSCRIPTEN__` + `!filter` gate in
+`WebPsbHeader.h`, after any flagged v3/v4 header is decoded:
+- Validate whether the body `[offsetEncrypt, offsetChunkOffsets)` is already
+  valid plaintext (double-array trie `charset`/`namesData`/`nameIndexes`
+  integrity, root container, and NUL-terminated string table). Already-plain
+  PSBs pass untouched.
+- Otherwise recover any arbitrary 32-bit xorshift128 seed from the bounded
+  double-array trie header at `offsetNames` across all four zero-word-refill
+  first-word widths (`1..4`), verify `namesData` header agreement, then run full
+  trie/root/strings validation and reject ambiguous or invalid candidates before
+  mutating input bytes. No game identity, resource name, hash, or fixed key is
+  used. Explicit filters and non-Web builds keep the native flow untouched.
