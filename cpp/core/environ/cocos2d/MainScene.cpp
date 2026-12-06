@@ -2059,8 +2059,10 @@ void TVPMainScene::initialize() {
     ScreenRatio = screenSize.height / designSize.height;
     designSize.width = designSize.height * screenSize.width / screenSize.height;
     initWithSize(designSize);
+#ifndef __EMSCRIPTEN__
     addChild(LayerColor::create(Color4B::BLACK, designSize.width,
                                 designSize.height));
+#endif
     GameNode = cocos2d::Node::create();
     // horizontal
     // std::swap(designSize.width, designSize.height);

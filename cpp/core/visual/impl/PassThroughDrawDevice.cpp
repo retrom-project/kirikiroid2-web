@@ -415,14 +415,9 @@ void tTVPPassThroughDrawDevice::NotifyLayerResize(iTVPLayerManager *manager) {
 void tTVPPassThroughDrawDevice::Show() {
     if(Drawer) {
         Drawer->Show();
+        return;
     }
-    // Upload composited layer bitmap to Cocos2D sprite texture.
-    static int ptddShowCnt = 0;
-    if(ptddShowCnt < 3) {
-        spdlog::get("core")->warn("PTDD::Show Window={} Drawer={} Managers={}",
-                                  (void*)Window, (void*)Drawer, Managers.size());
-        ptddShowCnt++;
-    }
+    // Fallback when Drawer has not been created yet.
     if(Window) {
         iWindowLayer *form = Window->GetForm();
         if(form && !Managers.empty()) {

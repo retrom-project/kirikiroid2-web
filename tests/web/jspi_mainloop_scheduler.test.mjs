@@ -338,3 +338,127 @@ for (const mode of ["reported", "draining", "settled"]) {
       "an unreported trap remains a scheduler failure");
 }
 console.log("JSPI fatal stop/drain tests passed");
+
+// Frame-pacer tests: default 60 FPS, 60 Hz jitter passthrough (no drops),
+// high-refresh rate limiting (120/144 Hz -> 60 FPS), explicit `?fps=` and
+// `Module.targetFps` overrides, and display-rate transitions.
+function runPacerSimulation({search = "", moduleTargetFps, intervals}) {
+  let ticks = 0;
+  let api;
+  const loop = {func: null, scheduler: null, pause() { this.scheduler = null; }};
+  const instance = {_krkr2_host_cancel_bookmark_load() {}};
+  if (moduleTargetFps !== undefined) instance.targetFps = moduleTargetFps;
+  const sandbox = vm.createContext({
+    addToLibrary(value) { api = value; }, MainLoop: loop, Module: instance,
+    setMainLoop(fn) { loop.func = fn; loop.scheduler = () => {}; },
+    handleException(error) { throw error; },
+    wasmTable: {get() { return () => {}; }},
+    krkr2JspiContext: {promising() { return () => { ++ticks; }; }},
+    URLSearchParams, performance: {now: () => 0}, location: {search},
+    requestAnimationFrame() {}, Promise, Map, Number, Object, Math, document: {},
+  });
+  vm.runInContext(source, sandbox);
+  api.emscripten_set_main_loop_arg(1, 0, 0, false);
+  let t = 0;
+  sandbox.__tvpRafT = t;
+  loop.func(); // initial frame at t=0
+  for (const dt of intervals) {
+    t += dt;
+    sandbox.__tvpRafT = t;
+    loop.func();
+  }
+  return ticks;
+}
+
+{
+  // Default targetFps is 60, and 60 Hz with deterministic ±1.2 ms jitter
+  // must pass through 1:1 without dropping a single frame.
+  const jitter = [-1.2, 1.1, -0.7, 0.9, -0.4, 0.3, -1.0, 1.0];
+  const intervals60 = Array.from({length: 600}, (_, i) => (1000 / 60) + jitter[i % jitter.length]);
+  const ticks60 = runPacerSimulation({intervals: intervals60});
+  assert.equal(ticks60, 601, "60 Hz with ±1.2 ms jitter must pass through 1:1 at 60 FPS");
+
+  // 59.94 Hz and 60.03 Hz displays must pass through 1:1 without beat skips.
+  const ticks5994 = runPacerSimulation({intervals: Array(600).fill(1000 / 59.94)});
+  assert.equal(ticks5994, 601, "59.94 Hz must pass through 1:1");
+  const ticks6003 = runPacerSimulation({intervals: Array(600).fill(1000 / 60.03)});
+  assert.equal(ticks6003, 601, "60.03 Hz must pass through 1:1");
+
+  // 120 Hz display targeting default 60 FPS must run every second vsync.
+  const intervals120 = Array.from({length: 600}, (_, i) => (1000 / 120) + (i % 2 === 0 ? -0.4 : 0.4));
+  const ticks120 = runPacerSimulation({intervals: intervals120});
+  assert.ok(ticks120 >= 299 && ticks120 <= 302,
+      `120 Hz -> 60 FPS expected ~301 ticks, got ${ticks120}`);
+
+  // 144 Hz display targeting default 60 FPS over 720 vsyncs (5 s) -> ~300 ticks.
+  const intervals144 = Array.from({length: 720}, (_, i) => (1000 / 144) + (i % 2 === 0 ? -0.3 : 0.3));
+  const ticks144 = runPacerSimulation({intervals: intervals144});
+  assert.ok(ticks144 >= 299 && ticks144 <= 302,
+      `144 Hz -> 60 FPS expected ~301 ticks, got ${ticks144}`);
+
+  // Explicit `?fps=30` on 60 Hz must limit to ~30 FPS, overriding Module.targetFps.
+  const ticks30 = runPacerSimulation({
+    search: "?fps=30",
+    moduleTargetFps: 45,
+    intervals: intervals60,
+  });
+  assert.ok(ticks30 >= 299 && ticks30 <= 302,
+      `?fps=30 on 60 Hz expected ~301 ticks, got ${ticks30}`);
+
+  // Module.targetFps applies when `?fps=` is absent or invalid.
+  const ticksMod30 = runPacerSimulation({
+    search: "?fps=invalid",
+    moduleTargetFps: 30,
+    intervals: intervals60,
+  });
+  assert.ok(ticksMod30 >= 299 && ticksMod30 <= 302,
+      `Module.targetFps=30 expected ~301 ticks, got ${ticksMod30}`);
+
+  // Switching from 120 Hz to 60 Hz display adapts back to 1:1 passthrough.
+  const switched = [
+    ...Array(60).fill(1000 / 120),
+    ...Array(120).fill(1000 / 60),
+  ];
+  const ticksSwitched = runPacerSimulation({intervals: switched});
+  assert.ok(ticksSwitched >= 145 && ticksSwitched <= 155,
+      `120 Hz -> 60 Hz switch expected ~151 ticks, got ${ticksSwitched}`);
+
+  // Deterministic pseudo-Gaussian browser vsync-grid noise (sigma = 1.5 ms on 60 Hz
+  // and 0.6 ms on 144 Hz) must NOT drop frames on 60 Hz or lose phase on 144 Hz.
+  let seed = 42;
+  const randn = () => {
+    let u = 0;
+    for (let i = 0; i < 6; ++i) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      u += seed / 4294967296;
+    }
+    return (u - 3) * 1.414;
+  };
+  const gridIntervals = (hz, count, sigma) => {
+    const out = [];
+    let prev = 0;
+    for (let i = 1; i <= count; ++i) {
+      const cur = i * (1000 / hz) + randn() * sigma;
+      out.push(Math.max(1, cur - prev));
+      prev = cur;
+    }
+    return out;
+  };
+  const ticks60Grid = runPacerSimulation({intervals: gridIntervals(60, 3600, 1.5)});
+  assert.equal(ticks60Grid, 3601,
+      `60 Hz grid with sigma=1.5ms must pass through 1:1 without skips, got ${ticks60Grid}`);
+
+  const ticks144Grid = runPacerSimulation({intervals: gridIntervals(144, 1440, 0.6)});
+  assert.ok(ticks144Grid >= 597 && ticks144Grid <= 604,
+      `144 Hz grid with sigma=0.6ms -> 60 FPS expected ~601 ticks, got ${ticks144Grid}`);
+
+  // Switching from 60 Hz to 120 Hz adapts to 60 FPS pacing within a few frames.
+  const switchedUp = [
+    ...Array(60).fill(1000 / 60),
+    ...Array(240).fill(1000 / 120),
+  ];
+  const ticksSwitchedUp = runPacerSimulation({intervals: switchedUp});
+  assert.ok(ticksSwitchedUp >= 176 && ticksSwitchedUp <= 186,
+      `60 Hz -> 120 Hz switch expected ~181 ticks, got ${ticksSwitchedUp}`);
+}
+console.log("JSPI frame-pacer tests passed");

@@ -14,6 +14,7 @@ python3 .github/rpg-runtime/test-display-monitors.py
 python3 .github/rpg-runtime/test-window-placement.py
 python3 .github/rpg-runtime/test-plugin-module-name.py
 python3 .github/rpg-runtime/test-web-psb-header.py
+python3 .github/rpg-runtime/test-web-psb-shared-cache.py
 python3 .github/rpg-runtime/test-font-candidates.py
 python3 .github/rpg-runtime/test-font-discovery.py
 python3 .github/rpg-runtime/test-font-baseline.py
@@ -26,5 +27,7 @@ node tests/web/sqlite_vlfs_publish.test.mjs
 python3 .github/rpg-runtime/test-pthread-futex.py
 node tests/web/pthread_jspi.test.mjs
 node tests/web/jspi_mainloop_scheduler.test.mjs
+node tests/web/webgl_state_cache.test.mjs
+python3 .github/rpg-runtime/test-simd-visual.py
 node .github/rpg-runtime/test-vlfs.mjs
 python3 .github/rpg-runtime/test-release-assets.py

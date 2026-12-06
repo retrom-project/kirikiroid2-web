@@ -85,6 +85,16 @@ namespace motion {
                it != loadedResource.winSourceTextures.end()) {
                 return it->second.texture;
             }
+#ifdef __EMSCRIPTEN__
+            auto *sharedRenderManager =
+                render_backend_guess::getPrivateOpenGLRenderManager_guess();
+            if(auto *sharedTexture = detail::lookupWebSharedWinTexture(
+                   groupNode.GetOwner(), sharedRenderManager, liveGroupKey)) {
+                auto &cached = loadedResource.winSourceTextures[liveGroupKey];
+                cached.setTexture(sharedTexture);
+                return cached.texture;
+            }
+#endif
 
             const PSB::PSBRawNode textureNode =
                 groupNode.GetDictionaryValueStrict("texture");
@@ -181,6 +191,11 @@ namespace motion {
             // path operation, not a scope guard; a throwing Release is not
             // retried by the surrounding unwind cleanup either.
             texture->Release();
+#ifdef __EMSCRIPTEN__
+            detail::storeWebSharedWinTexture(
+                groupNode.GetOwner(), renderManager, liveGroupKey,
+                cached.texture);
+#endif
             return cached.texture;
         }
 

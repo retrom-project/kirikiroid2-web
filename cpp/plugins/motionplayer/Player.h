@@ -381,6 +381,7 @@ namespace motion {
         void draw(tTJSVariant target);
         // Direct D3DLayer listener route.
         void drawToTexture_guess(iTVPTexture2D *target, float x, float y);
+        [[nodiscard]] bool isDrawNoOpForD3D_guess() const;
         void frameProgress(double dt);
 
         // Viewport/display

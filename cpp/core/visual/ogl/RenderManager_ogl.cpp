@@ -9,6 +9,7 @@
 #include "MsgIntf.h"
 #include <string>
 #include "../tvpgl.h"
+#include "../SimdResizeRGBA.h"
 #include "SysInitIntf.h"
 #include <assert.h>
 #include <sstream>
@@ -222,6 +223,15 @@ static void TVPInitGLExtensionFunc() {
 #endif
 
     GL_CHECK_unpack_subimage = TVPCheckGLExtension("GL_EXT_unpack_subimage");
+#ifdef __EMSCRIPTEN__
+    // GL_UNPACK_ROW_LENGTH is core in WebGL 2 / OpenGL ES 3.0 and not listed
+    // as the WebGL 1 GL_EXT_unpack_subimage extension.
+    if(!GL_CHECK_unpack_subimage &&
+       EM_ASM_INT({ return GL.currentContext ? GL.currentContext.version : 1; }) >=
+           2) {
+        GL_CHECK_unpack_subimage = true;
+    }
+#endif
     GL_CHECK_shader_framebuffer_fetch =
         TVPCheckGLExtension("GL_EXT_shader_framebuffer_fetch") ||
         TVPCheckGLExtension("GL_ARM_shader_framebuffer_fetch") ||
@@ -487,6 +497,16 @@ static unsigned int power_of_two(unsigned int input, unsigned int value = 32) {
         value <<= 1;
     }
     return value;
+}
+static unsigned int mutable_texture_dim(unsigned int input) {
+#ifdef __EMSCRIPTEN__
+    // WebGL natively supports NPOT textures with CLAMP_TO_EDGE + non-mipmap
+    // filters. Avoid power-of-two inflation (e.g. 1280x720 -> 2048x1024) that
+    // wastes 2.28x VRAM and slows glReadPixels readbacks.
+    return input < 4u ? 4u : ((input + 3u) & ~3u);
+#else
+    return power_of_two(input);
+#endif
 }
 
 static void _glBindTexture2D(GLuint t) {
@@ -794,7 +814,12 @@ static tjs_uint8 *TVPShrink(tjs_uint *dpitch, const tjs_uint8 *src,
     }
     *dpitch = (dstw * 4 + 7) & ~7;
     tjs_uint8 *tmp = new tjs_uint8[*dpitch * dsth];
-#ifndef KRKR2_NO_OPENCV
+#if defined(__wasm_simd128__)
+    tvp_simd::ResizeLinearRGBA(src, spitch, static_cast<int>(srcw),
+                               static_cast<int>(srch), tmp,
+                               static_cast<int>(*dpitch),
+                               static_cast<int>(dstw), static_cast<int>(dsth));
+#elif !defined(KRKR2_NO_OPENCV)
     cv::Size dsize(dstw, dsth);
     cv::Mat src_img(srch, srcw, CV_8UC4, (void *)src, spitch);
     cv::Mat dst_img(dsth, dstw, CV_8UC4, (void *)tmp, *dpitch);
@@ -1028,20 +1053,27 @@ protected:
             default:
                 return;
         }
+        bool setRowLength = false;
         bool rearranged = false;
-        if(GL_CHECK_unpack_subimage) {
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / pixsize);
-        } else if(pitch != w * pixsize) {
-            rearranged = true;
-            unsigned int arrpitch = w * pixsize;
-            unsigned char *arr = new unsigned char[arrpitch * h], *p = arr;
-            for(int i = 0; i < h; ++i, p += arrpitch, src += pitch)
-                memcpy(p, src, arrpitch);
-            src = arr;
+        if(pitch != static_cast<int>(w * pixsize)) {
+            if(GL_CHECK_unpack_subimage &&
+               pitch >= static_cast<int>(w * pixsize) &&
+               (pitch % static_cast<int>(pixsize) == 0)) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH,
+                              pitch / static_cast<int>(pixsize));
+                setRowLength = true;
+            } else {
+                rearranged = true;
+                unsigned int arrpitch = w * pixsize;
+                unsigned char *arr = new unsigned char[arrpitch * h], *p = arr;
+                for(int i = 0; i < h; ++i, p += arrpitch, src += pitch)
+                    memcpy(p, src, arrpitch);
+                src = arr;
+            }
         }
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, pixfmt, GL_UNSIGNED_BYTE,
                         src);
-        if(GL_CHECK_unpack_subimage)
+        if(setRowLength)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         if(rearranged)
             delete[] src;
@@ -1778,8 +1810,10 @@ public:
         if(!pixel) {
             _scaleW = sw;
             _scaleH = sh;
-            unsigned int intw = power_of_two(w * sw),
-                         inth = power_of_two(h * sh);
+            unsigned int intw = mutable_texture_dim(
+                             static_cast<unsigned int>(w * sw)),
+                         inth = mutable_texture_dim(
+                             static_cast<unsigned int>(h * sh));
             if(intw < w)
                 _scaleW = (float)intw / w; // use entire texture if possible
             if(inth < h)
@@ -1794,7 +1828,7 @@ public:
         int intw = w, inth = h;
         if(pixel)
             intw = pitch / pixsize;
-        intw = power_of_two(intw), inth = power_of_two(inth);
+        intw = mutable_texture_dim(intw), inth = mutable_texture_dim(inth);
         if(!pixel || pitch == intw * pixsize) {
             if(inth == h) {
                 InternalInit(pixel, intw, inth, pitch);
@@ -1845,24 +1879,13 @@ public:
     void Update(const void *pixel, TVPTextureFormat::e format, int pitch,
                 const tTVPRect &rc) override {
         if(PixelData) {
-            if(rc.left > 0 || rc.top > 0 || rc.bottom < Height ||
-               rc.right < Width) {
-                unsigned char *src = (unsigned char *)pixel,
-                              *dst = (unsigned char *)PixelData;
-                int dpitch = internalW * 4;
-                for(int y = 0; y < Height; ++y) {
-                    memcpy(dst, src, dpitch);
-                    src += pitch;
-                    dst += dpitch;
-                }
-                pixel = PixelData;
-                pitch = internalW * 4;
-                PixelDataCounter = 5;
-            } else {
-                delete[] PixelData;
-                PixelData = nullptr;
+            if(IsTextureDirty) {
+                InternalUpdate(PixelData, internalW * 4, 0, 0, internalW,
+                               internalH);
+                IsTextureDirty = false;
             }
-            IsTextureDirty = false;
+            delete[] PixelData;
+            PixelData = nullptr;
         }
         InternalUpdate(pixel, pitch, rc.left, rc.top, rc.get_width(),
                        rc.get_height());
@@ -1890,7 +1913,8 @@ public:
                 delete[] PixelData;
                 PixelData = nullptr;
             }
-            InternalInit(nullptr, power_of_two(w), power_of_two(h), 0);
+            InternalInit(nullptr, mutable_texture_dim(w),
+                         mutable_texture_dim(h), 0);
         }
         Width = w;
         Height = h;
@@ -2407,7 +2431,7 @@ bool tTVPOGLTexture2D::RestoreNormalSize() {
         GLuint newtex;
         glGenTextures(1, &newtex);
         cocos2d::GL::bindTexture2D(newtex);
-        tjs_int intw = power_of_two(w), inth = power_of_two(h);
+        tjs_int intw = mutable_texture_dim(w), inth = mutable_texture_dim(h);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, intw, inth, 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);

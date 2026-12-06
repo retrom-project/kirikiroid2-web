@@ -444,6 +444,7 @@ namespace motion {
         // Listener slots invoked by D3DLayer update/draw fan-out.
         bool IsVisible() override;
         void Draw(iTVPTexture2D *target) override;
+        bool IsDrawNoOp() const override;
 
         // Primary-slot access is deliberately unchecked. The native API relies
         // on load-before-use sequencing after construction or clear.

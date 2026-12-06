@@ -72,9 +72,16 @@ addToLibrary({
     };
     // Browser-only frame-pump policy. Keep RAF as the sole scheduler, but use
     // its display-synchronised timestamp to limit how often the WASM main loop
-    // runs. The target defaults to 15 FPS and can be overridden with
-    // `?fps=<positive number>`; invalid values deliberately fall back to 15.
-    var targetFps = 15;
+    // runs. The target defaults to 60 FPS and can be overridden with
+    // `Module.targetFps` or `?fps=<positive number>`; invalid values fall back
+    // to 60. When the display refresh rate is already at or below the target
+    // (e.g. 60 Hz display targeting 60 FPS), pass RAF callbacks through 1:1 to
+    // avoid frame-skip beats from sub-millisecond RAF timestamp jitter.
+    var targetFps = 60;
+    var moduleFps = Number(Module['targetFps']);
+    if (Number.isFinite(moduleFps) && moduleFps > 0) {
+      targetFps = moduleFps;
+    }
     try {
       var requestedFps = Number(
           new URLSearchParams(globalThis.location?.search || '').get('fps'));
@@ -85,6 +92,9 @@ addToLibrary({
     var frameInterval = 1000 / targetFps;
     var lastRafTimestamp = -1;
     var accumulatedTime = 0;
+    var smoothedRafInterval = -1;
+    var fastRafStreak = 0;
+    var slowRafStreak = 0;
 
     // TVPWebFrameTickUpdate consumes the same timestamp for its main-thread
     // clock phase lock. Install the wrapper before setMainLoop schedules its
@@ -125,14 +135,52 @@ addToLibrary({
         return runTick();
       }
 
-      accumulatedTime += elapsed;
-      if (accumulatedTime + 0.001 < frameInterval) return;
+      if (elapsed >= 1 && elapsed <= 250) {
+        if (smoothedRafInterval < 0) {
+          smoothedRafInterval = elapsed;
+          fastRafStreak = 0;
+          slowRafStreak = 0;
+        } else if (elapsed < smoothedRafInterval * 0.65) {
+          // Sustained faster cadence (e.g. moved from 60 Hz to 120 Hz display,
+          // or recovering after an initial slow startup frame).
+          slowRafStreak = 0;
+          if (++fastRafStreak >= 4) {
+            smoothedRafInterval = elapsed;
+            fastRafStreak = 0;
+          }
+        } else if (elapsed > smoothedRafInterval * 1.4) {
+          // Sustained slower cadence (e.g. moved from 120 Hz to 60 Hz display).
+          fastRafStreak = 0;
+          if (++slowRafStreak >= 8) {
+            smoothedRafInterval = elapsed;
+            slowRafStreak = 0;
+          }
+        } else {
+          // Symmetric EMA within normal jitter range avoids downward bias from
+          // sub-frame RAF timestamp jitter on 60 Hz panels.
+          smoothedRafInterval = smoothedRafInterval * 0.85 + elapsed * 0.15;
+          fastRafStreak = 0;
+          slowRafStreak = 0;
+        }
+      }
 
-      // Consume one due frame, preserve its fractional remainder for stable
-      // non-divisor rates such as 45 FPS on a 60 Hz display, and discard any
-      // additional whole frames accumulated during a stall.
-      accumulatedTime = Math.max(0, accumulatedTime - frameInterval);
-      accumulatedTime %= frameInterval;
+      // Pass through 1:1 when the display cadence is already at or slower than
+      // targetFps (within 10% tolerance for 59.94/60.03 Hz panels and jitter).
+      if (smoothedRafInterval >= frameInterval * 0.9) {
+        accumulatedTime = 0;
+        return runTick();
+      }
+
+      var step = smoothedRafInterval > 0 ? smoothedRafInterval : elapsed;
+      var tolerance = Math.min(step * 0.5, frameInterval * 0.45);
+      accumulatedTime += elapsed;
+      if (accumulatedTime + tolerance < frameInterval) return;
+
+      // Consume one due frame while preserving signed sub-frame phase error
+      // (for non-divisor ratios such as 60 FPS on 144 Hz), but discard excess
+      // whole-frame time accumulated during a stall so we never burst frames.
+      accumulatedTime -= frameInterval;
+      if (accumulatedTime > frameInterval) accumulatedTime = 0;
       return runTick();
     };
     setMainLoop(iterFunc, fps, simulateInfiniteLoop, arg);
