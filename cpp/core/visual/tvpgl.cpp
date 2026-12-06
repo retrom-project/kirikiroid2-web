@@ -21,6 +21,9 @@
 #ifdef __EMSCRIPTEN__
 #include "ScriptMgnIntf.h"
 #endif
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #define __cdecl
 #define TVP_REVRGB(v)                                                          \
@@ -476,6 +479,49 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_0xA85BB8_c,
         len -= prefix;
     }
 
+#if defined(__wasm_simd128__)
+    const v128_t vzero = wasm_i16x8_splat(0);
+    const v128_t v0xff8 = wasm_i8x16_splat(-1);
+    const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+    auto blend4 = [&](tjs_uint32 *dst4, const v128_t sVec) {
+        const v128_t dVec = wasm_v128_load(dst4);
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+        const v128_t aLo = wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+        const v128_t diffLo =
+            wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo), wasm_i16x8_mul(dLo, aLo));
+        const v128_t resLo = wasm_v128_and(
+            wasm_i16x8_add(dLo, wasm_u16x8_shr(diffLo, 8)), v0x00ff);
+
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+        const v128_t aHi = wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+        const v128_t diffHi =
+            wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi), wasm_i16x8_mul(dHi, aHi));
+        const v128_t resHi = wasm_v128_and(
+            wasm_i16x8_add(dHi, wasm_u16x8_shr(diffHi, 8)), v0x00ff);
+
+        wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+    };
+
+    while(len >= 8) {
+        const v128_t s0 = wasm_v128_load(src);
+        const v128_t s1 = wasm_v128_load(src + 4);
+        const v128_t alphas = wasm_i8x16_shuffle(
+            s0, s1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27, 31);
+        if(wasm_i8x16_all_true(wasm_i8x16_eq(alphas, v0xff8))) {
+            wasm_v128_store(dest, s0);
+            wasm_v128_store(dest + 4, s1);
+        } else if(wasm_v128_any_true(alphas)) {
+            blend4(dest, s0);
+            blend4(dest + 4, s1);
+        }
+
+        dest += 8;
+        src += 8;
+        len -= 8;
+    }
+#else
     while(len >= 8) {
         bool allOpaque = true;
         bool allTransparent = true;
@@ -501,16 +547,118 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_0xA85BB8_c,
         src += 8;
         len -= 8;
     }
+#endif
 
     if(len > 0) {
         TVPAlphaBlend_HDA_c(dest, src, len);
     }
 }
 
+#if defined(__wasm_simd128__)
+static inline v128_t TVPSimdAddAlphaBlend4_n_a(v128_t dVec, v128_t sVec) {
+    const v128_t vzero = wasm_i16x8_splat(0);
+    const v128_t v255rgb = wasm_i16x8_make(255, 255, 255, 0, 255, 255, 255, 0);
+    const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+    const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+    const v128_t invLo = wasm_i16x8_sub(
+        v255rgb, wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8));
+    const v128_t rLo = wasm_u16x8_shr(wasm_i16x8_mul(dLo, invLo), 8);
+
+    const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+    const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+    const v128_t invHi = wasm_i16x8_sub(
+        v255rgb, wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8));
+    const v128_t rHi = wasm_u16x8_shr(wasm_i16x8_mul(dHi, invHi), 8);
+
+    return wasm_u8x16_add_sat(wasm_u8x16_narrow_i16x8(rLo, rHi), sVec);
+}
+
+static inline v128_t TVPSimdAddAlphaBlend4_a_a(v128_t dVec, v128_t sVec) {
+    const v128_t vzero = wasm_i16x8_splat(0);
+    const v128_t v255rgb = wasm_i16x8_make(255, 255, 255, 0, 255, 255, 255, 0);
+    const v128_t vRgbMask = wasm_i32x4_splat(0x00ffffff);
+    const v128_t vAlphaMask =
+        wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
+
+    const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+    const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+    const v128_t invLo = wasm_i16x8_sub(
+        v255rgb, wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8));
+    const v128_t rLo = wasm_u16x8_shr(wasm_i16x8_mul(dLo, invLo), 8);
+    const v128_t sumLo = wasm_i16x8_sub(
+        wasm_i16x8_add(dLo, sLo), wasm_u16x8_shr(wasm_i16x8_mul(dLo, sLo), 8));
+    const v128_t daLo = wasm_i16x8_sub(sumLo, wasm_u16x8_shr(sumLo, 8));
+
+    const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+    const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+    const v128_t invHi = wasm_i16x8_sub(
+        v255rgb, wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8));
+    const v128_t rHi = wasm_u16x8_shr(wasm_i16x8_mul(dHi, invHi), 8);
+    const v128_t sumHi = wasm_i16x8_sub(
+        wasm_i16x8_add(dHi, sHi), wasm_u16x8_shr(wasm_i16x8_mul(dHi, sHi), 8));
+    const v128_t daHi = wasm_i16x8_sub(sumHi, wasm_u16x8_shr(sumHi, 8));
+
+    const v128_t rgb = wasm_u8x16_add_sat(
+        wasm_u8x16_narrow_i16x8(rLo, rHi), wasm_v128_and(sVec, vRgbMask));
+    const v128_t daU8 = wasm_u8x16_narrow_i16x8(daLo, daHi);
+    return wasm_v128_bitselect(daU8, rgb, vAlphaMask);
+}
+#endif
+
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAlphaBlend_o_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vzero = wasm_i16x8_splat(0);
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        const v128_t vRgbMask = wasm_i32x4_splat(0x00ffffff);
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t dVec = wasm_v128_load(dest);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+            const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+            const v128_t aLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8),
+                    vOpa),
+                8);
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+            const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+            const v128_t aHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8),
+                    vOpa),
+                8);
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(
+                dest,
+                wasm_v128_and(wasm_u8x16_narrow_i16x8(resLo, resHi), vRgbMask));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 d1, s, d, sopa;
     if(len > 0) {
         int lu_n = (len + (4 - 1)) / 4;
@@ -578,6 +726,69 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_o_c,
 TVP_GL_FUNC_DECL(void, TVPAlphaBlend_HDA_o_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vzero = wasm_i16x8_splat(0);
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        auto blend4 = [&](tjs_uint32 *dst4, const v128_t sVec) {
+            const v128_t dVec = wasm_v128_load(dst4);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+            const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+            const v128_t aLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8),
+                    vOpa),
+                8);
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+            const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+            const v128_t aHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8),
+                    vOpa),
+                8);
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+        };
+        while(len >= 8) {
+            const v128_t s0 = wasm_v128_load(src);
+            const v128_t s1 = wasm_v128_load(src + 4);
+            const v128_t alphas = wasm_i8x16_shuffle(
+                s0, s1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27,
+                31);
+            if(wasm_v128_any_true(alphas)) {
+                blend4(dest, s0);
+                blend4(dest + 4, s1);
+            }
+            dest += 8;
+            src += 8;
+            len -= 8;
+        }
+        while(len >= 4) {
+            blend4(dest, wasm_v128_load(src));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 d1, s, d, sopa;
     if(len > 0) {
         int lu_n = (len + (4 - 1)) / 4;
@@ -801,6 +1012,126 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_d_0xA862C8_c,
         len -= prefix;
     }
 
+#if defined(__wasm_simd128__)
+    const v128_t vzero = wasm_i16x8_splat(0);
+    const v128_t v0xff8 = wasm_i8x16_splat(-1);
+    const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+    const v128_t v255rgb = wasm_i16x8_make(255, 255, 255, 0, 255, 255, 255, 0);
+    // Fast path when all 8 dest pixels have da == 0xFF:
+    // TVPOpacityOnOpacityTable[(sa<<8)|255] == sa and TVPNegativeMulTable[...] == 255.
+    auto blend4OpaqueDest = [&](tjs_uint32 *dst4, const v128_t sVec,
+                                const v128_t dVec) {
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+        const v128_t aLo = wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+        const v128_t diffLo =
+            wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo), wasm_i16x8_mul(dLo, aLo));
+        const v128_t resLo = wasm_v128_and(
+            wasm_i16x8_add(dLo, wasm_u16x8_shr(diffLo, 8)), v0x00ff);
+
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+        const v128_t aHi = wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+        const v128_t diffHi =
+            wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi), wasm_i16x8_mul(dHi, aHi));
+        const v128_t resHi = wasm_v128_and(
+            wasm_i16x8_add(dHi, wasm_u16x8_shr(diffHi, 8)), v0x00ff);
+
+        wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+    };
+    // Fast path when all 8 dest pixels have da == 0x00:
+    // TVPOpacityOnOpacityTable[(sa<<8)|0] == 255 and TVPNegativeMulTable[...] == sa.
+    auto blend4ZeroDest = [&](tjs_uint32 *dst4, const v128_t sVec,
+                              const v128_t dVec) {
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+        const v128_t diffLo = wasm_i16x8_sub(wasm_i16x8_mul(sLo, v255rgb),
+                                             wasm_i16x8_mul(dLo, v255rgb));
+        const v128_t rgbLo = wasm_v128_and(
+            wasm_i16x8_add(dLo, wasm_u16x8_shr(diffLo, 8)), v0x00ff);
+        const v128_t resLo =
+            wasm_i16x8_shuffle(rgbLo, sLo, 0, 1, 2, 11, 4, 5, 6, 15);
+
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+        const v128_t diffHi = wasm_i16x8_sub(wasm_i16x8_mul(sHi, v255rgb),
+                                             wasm_i16x8_mul(dHi, v255rgb));
+        const v128_t rgbHi = wasm_v128_and(
+            wasm_i16x8_add(dHi, wasm_u16x8_shr(diffHi, 8)), v0x00ff);
+        const v128_t resHi =
+            wasm_i16x8_shuffle(rgbHi, sHi, 0, 1, 2, 11, 4, 5, 6, 15);
+
+        wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+    };
+    auto blend4D = [&](tjs_uint32 *dst4, const v128_t sVec, const v128_t dVec,
+                       const tjs_uint32 *src4) {
+        const tjs_uint32 addr0 = ((src4[0] >> 16) & 0xff00) + (dst4[0] >> 24);
+        const tjs_uint32 addr1 = ((src4[1] >> 16) & 0xff00) + (dst4[1] >> 24);
+        const tjs_uint32 addr2 = ((src4[2] >> 16) & 0xff00) + (dst4[2] >> 24);
+        const tjs_uint32 addr3 = ((src4[3] >> 16) & 0xff00) + (dst4[3] >> 24);
+        const uint16_t a0 = TVPOpacityOnOpacityTable[addr0];
+        const uint16_t a1 = TVPOpacityOnOpacityTable[addr1];
+        const uint16_t a2 = TVPOpacityOnOpacityTable[addr2];
+        const uint16_t a3 = TVPOpacityOnOpacityTable[addr3];
+        const uint16_t da0 = TVPNegativeMulTable[addr0];
+        const uint16_t da1 = TVPNegativeMulTable[addr1];
+        const uint16_t da2 = TVPNegativeMulTable[addr2];
+        const uint16_t da3 = TVPNegativeMulTable[addr3];
+
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+        const v128_t aLo = wasm_i16x8_make(a0, a0, a0, 0, a1, a1, a1, 0);
+        const v128_t diffLo =
+            wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo), wasm_i16x8_mul(dLo, aLo));
+        v128_t resLo = wasm_v128_and(
+            wasm_i16x8_add(dLo, wasm_u16x8_shr(diffLo, 8)), v0x00ff);
+        resLo = wasm_i16x8_replace_lane(resLo, 3, da0);
+        resLo = wasm_i16x8_replace_lane(resLo, 7, da1);
+
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+        const v128_t aHi = wasm_i16x8_make(a2, a2, a2, 0, a3, a3, a3, 0);
+        const v128_t diffHi =
+            wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi), wasm_i16x8_mul(dHi, aHi));
+        v128_t resHi = wasm_v128_and(
+            wasm_i16x8_add(dHi, wasm_u16x8_shr(diffHi, 8)), v0x00ff);
+        resHi = wasm_i16x8_replace_lane(resHi, 3, da2);
+        resHi = wasm_i16x8_replace_lane(resHi, 7, da3);
+
+        wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+    };
+
+    while(len >= 8) {
+        const v128_t s0 = wasm_v128_load(src);
+        const v128_t s1 = wasm_v128_load(src + 4);
+        const v128_t alphas = wasm_i8x16_shuffle(
+            s0, s1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27, 31);
+        if(wasm_i8x16_all_true(wasm_i8x16_eq(alphas, v0xff8))) {
+            wasm_v128_store(dest, s0);
+            wasm_v128_store(dest + 4, s1);
+        } else if(wasm_v128_any_true(alphas)) {
+            const v128_t d0 = wasm_v128_load(dest);
+            const v128_t d1 = wasm_v128_load(dest + 4);
+            const v128_t dAlphas = wasm_i8x16_shuffle(
+                d0, d1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27,
+                31);
+            if(wasm_i8x16_all_true(wasm_i8x16_eq(dAlphas, v0xff8))) {
+                blend4OpaqueDest(dest, s0, d0);
+                blend4OpaqueDest(dest + 4, s1, d1);
+            } else if(!wasm_v128_any_true(dAlphas)) {
+                blend4ZeroDest(dest, s0, d0);
+                blend4ZeroDest(dest + 4, s1, d1);
+            } else {
+                blend4D(dest, s0, d0, src);
+                blend4D(dest + 4, s1, d1, src + 4);
+            }
+        }
+
+        dest += 8;
+        src += 8;
+        len -= 8;
+    }
+#else
     while(len >= 8) {
         bool allOpaque = true;
         bool allTransparent = true;
@@ -824,6 +1155,7 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_d_0xA862C8_c,
         src += 8;
         len -= 8;
     }
+#endif
 
     if(len > 0) {
         TVPAlphaBlend_d_c(dest, src, len);
@@ -833,6 +1165,30 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_d_0xA862C8_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAlphaBlend_a_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v256 = wasm_i16x8_splat(256);
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+            const v128_t pLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    sLo, wasm_i16x8_shuffle(sLo, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            const v128_t pHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    sHi, wasm_i16x8_shuffle(sHi, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            const v128_t sPremul = wasm_u8x16_narrow_i16x8(pLo, pHi);
+            wasm_v128_store(
+                dest, TVPSimdAddAlphaBlend4_a_a(wasm_v128_load(dest), sPremul));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 d1, s, d, sopa, addr, destalpha;
     {
         int ___index = 0;
@@ -864,6 +1220,82 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_a_c,
 TVP_GL_FUNC_DECL(void, TVPAlphaBlend_do_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+    if(len <= 0) {
+        return;
+    }
+#if defined(__wasm_simd128__)
+    const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+    auto blend4DO = [&](tjs_uint32 *dst4, const v128_t sVec,
+                        const tjs_uint32 *src4) {
+        const v128_t dVec = wasm_v128_load(dst4);
+        const tjs_uint32 addr0 =
+            (((src4[0] >> 24) * opa) & 0xff00) + (dst4[0] >> 24);
+        const tjs_uint32 addr1 =
+            (((src4[1] >> 24) * opa) & 0xff00) + (dst4[1] >> 24);
+        const tjs_uint32 addr2 =
+            (((src4[2] >> 24) * opa) & 0xff00) + (dst4[2] >> 24);
+        const tjs_uint32 addr3 =
+            (((src4[3] >> 24) * opa) & 0xff00) + (dst4[3] >> 24);
+        const uint16_t a0 = TVPOpacityOnOpacityTable[addr0];
+        const uint16_t a1 = TVPOpacityOnOpacityTable[addr1];
+        const uint16_t a2 = TVPOpacityOnOpacityTable[addr2];
+        const uint16_t a3 = TVPOpacityOnOpacityTable[addr3];
+        const uint16_t da0 = TVPNegativeMulTable[addr0];
+        const uint16_t da1 = TVPNegativeMulTable[addr1];
+        const uint16_t da2 = TVPNegativeMulTable[addr2];
+        const uint16_t da3 = TVPNegativeMulTable[addr3];
+
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+        const v128_t aLo = wasm_i16x8_make(a0, a0, a0, 0, a1, a1, a1, 0);
+        const v128_t diffLo =
+            wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo), wasm_i16x8_mul(dLo, aLo));
+        v128_t resLo = wasm_v128_and(
+            wasm_i16x8_add(dLo, wasm_u16x8_shr(diffLo, 8)), v0x00ff);
+        resLo = wasm_i16x8_replace_lane(resLo, 3, da0);
+        resLo = wasm_i16x8_replace_lane(resLo, 7, da1);
+
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+        const v128_t aHi = wasm_i16x8_make(a2, a2, a2, 0, a3, a3, a3, 0);
+        const v128_t diffHi =
+            wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi), wasm_i16x8_mul(dHi, aHi));
+        v128_t resHi = wasm_v128_and(
+            wasm_i16x8_add(dHi, wasm_u16x8_shr(diffHi, 8)), v0x00ff);
+        resHi = wasm_i16x8_replace_lane(resHi, 3, da2);
+        resHi = wasm_i16x8_replace_lane(resHi, 7, da3);
+
+        wasm_v128_store(dst4, wasm_u8x16_narrow_i16x8(resLo, resHi));
+    };
+
+    while(len >= 8) {
+        const v128_t s0 = wasm_v128_load(src);
+        const v128_t s1 = wasm_v128_load(src + 4);
+        const v128_t alphas = wasm_i8x16_shuffle(
+            s0, s1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27, 31);
+        bool skip = false;
+        if(!wasm_v128_any_true(alphas)) {
+            const v128_t d0 = wasm_v128_load(dest);
+            const v128_t d1 = wasm_v128_load(dest + 4);
+            const v128_t dAlphas = wasm_i8x16_shuffle(
+                d0, d1, 3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27,
+                31);
+            // When sa == 0 and da > 0, TVPOpacityOnOpacityTable[da] == 0 and
+            // TVPNegativeMulTable[da] == da, so skipping is bit-exact.
+            skip = wasm_i8x16_all_true(dAlphas);
+        }
+        if(!skip) {
+            blend4DO(dest, s0, src);
+            blend4DO(dest + 4, s1, src + 4);
+        }
+        dest += 8;
+        src += 8;
+        len -= 8;
+    }
+    if(len <= 0) {
+        return;
+    }
+#endif
     tjs_uint32 d1, s, d, sopa, addr, destalpha;
     if(len > 0) {
         int lu_n = (len + (4 - 1)) / 4;
@@ -943,6 +1375,39 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_do_c,
 TVP_GL_FUNC_DECL(void, TVPAlphaBlend_ao_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v256 = wasm_i16x8_splat(256);
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+            const v128_t saLo = wasm_u16x8_shr(wasm_i16x8_mul(sLo, vOpa), 8);
+            const v128_t saHi = wasm_u16x8_shr(wasm_i16x8_mul(sHi, vOpa), 8);
+            const v128_t sLoAdj =
+                wasm_i16x8_shuffle(sLo, saLo, 0, 1, 2, 11, 4, 5, 6, 15);
+            const v128_t sHiAdj =
+                wasm_i16x8_shuffle(sHi, saHi, 0, 1, 2, 11, 4, 5, 6, 15);
+            const v128_t pLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    sLoAdj,
+                    wasm_i16x8_shuffle(sLoAdj, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            const v128_t pHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    sHiAdj,
+                    wasm_i16x8_shuffle(sHiAdj, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            const v128_t sPremul = wasm_u8x16_narrow_i16x8(pLo, pHi);
+            wasm_v128_store(
+                dest, TVPSimdAddAlphaBlend4_a_a(wasm_v128_load(dest), sPremul));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -972,6 +1437,50 @@ TVP_GL_FUNC_DECL(void, TVPAlphaBlend_ao_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAlphaColorMat_c,
                  (tjs_uint32 * dest, const tjs_uint32 color, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vzero = wasm_i16x8_splat(0);
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        const v128_t vAlphaMask =
+            wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
+        const v128_t dVec = wasm_i32x4_splat(static_cast<int32_t>(color));
+        const v128_t dLo = wasm_u16x8_extend_low_u8x16(dVec);
+        const v128_t dHi = wasm_u16x8_extend_high_u8x16(dVec);
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(dest);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(sVec);
+            const v128_t aLo =
+                wasm_i16x8_shuffle(sLo, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(sVec);
+            const v128_t aHi =
+                wasm_i16x8_shuffle(sHi, vzero, 3, 3, 3, 8, 7, 7, 7, 8);
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(
+                dest,
+                wasm_v128_or(wasm_u8x16_narrow_i16x8(resLo, resHi),
+                             vAlphaMask));
+            dest += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 d1, s, d, sopa;
     if(len > 0) {
         int lu_n = (len + (4 - 1)) / 4;
@@ -1038,6 +1547,17 @@ TVP_GL_FUNC_DECL(void, TVPAlphaColorMat_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    while(len >= 4) {
+        wasm_v128_store(
+            dest,
+            TVPSimdAddAlphaBlend4_n_a(wasm_v128_load(dest),
+                                      wasm_v128_load(src)));
+        dest += 4;
+        src += 4;
+        len -= 4;
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1069,6 +1589,21 @@ TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_HDA_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vAlphaMask =
+            wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
+        while(len >= 4) {
+            const v128_t dVec = wasm_v128_load(dest);
+            const v128_t out =
+                TVPSimdAddAlphaBlend4_n_a(dVec, wasm_v128_load(src));
+            wasm_v128_store(dest, wasm_v128_bitselect(dVec, out, vAlphaMask));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1099,6 +1634,24 @@ TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_HDA_c,
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_o_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t sLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sVec), vOpa), 8);
+            const v128_t sHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sVec), vOpa), 8);
+            const v128_t sScaled = wasm_u8x16_narrow_i16x8(sLo, sHi);
+            wasm_v128_store(
+                dest, TVPSimdAddAlphaBlend4_n_a(wasm_v128_load(dest), sScaled));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1129,6 +1682,27 @@ TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_o_c,
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_HDA_o_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        const v128_t vAlphaMask =
+            wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
+        while(len >= 4) {
+            const v128_t dVec = wasm_v128_load(dest);
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t sLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sVec), vOpa), 8);
+            const v128_t sHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sVec), vOpa), 8);
+            const v128_t out = TVPSimdAddAlphaBlend4_n_a(
+                dVec, wasm_u8x16_narrow_i16x8(sLo, sHi));
+            wasm_v128_store(dest, wasm_v128_bitselect(dVec, out, vAlphaMask));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1183,6 +1757,17 @@ TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_d_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_a_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    while(len >= 4) {
+        wasm_v128_store(
+            dest,
+            TVPSimdAddAlphaBlend4_a_a(wasm_v128_load(dest),
+                                      wasm_v128_load(src)));
+        dest += 4;
+        src += 4;
+        len -= 4;
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1239,6 +1824,25 @@ TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_do_c,
 TVP_GL_FUNC_DECL(void, TVPAdditiveAlphaBlend_ao_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src, tjs_int len,
                   tjs_int opa)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t vOpa = wasm_i16x8_splat(static_cast<int16_t>(opa));
+        while(len >= 4) {
+            const v128_t sVec = wasm_v128_load(src);
+            const v128_t sLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sVec), vOpa), 8);
+            const v128_t sHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sVec), vOpa), 8);
+            wasm_v128_store(
+                dest,
+                TVPSimdAddAlphaBlend4_a_a(wasm_v128_load(dest),
+                                          wasm_u8x16_narrow_i16x8(sLo, sHi)));
+            dest += 4;
+            src += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -1315,6 +1919,27 @@ TVP_GL_FUNC_DECL(void, TVPConvertAdditiveAlphaToAlpha_c,
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPConvertAlphaToAdditiveAlpha_c,
                  (tjs_uint32 * buf, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v256 = wasm_i16x8_splat(256);
+        while(len >= 4) {
+            const v128_t v = wasm_v128_load(buf);
+            const v128_t lo = wasm_u16x8_extend_low_u8x16(v);
+            const v128_t hi = wasm_u16x8_extend_high_u8x16(v);
+            const v128_t rLo = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    lo, wasm_i16x8_shuffle(lo, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            const v128_t rHi = wasm_u16x8_shr(
+                wasm_i16x8_mul(
+                    hi, wasm_i16x8_shuffle(hi, v256, 3, 3, 3, 8, 7, 7, 7, 8)),
+                8);
+            wasm_v128_store(buf, wasm_u8x16_narrow_i16x8(rLo, rHi));
+            buf += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -4739,6 +5364,52 @@ TVP_GL_FUNC_DECL(void, TVPUnivTransBlend_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src1,
                   const tjs_uint32 *src2, const tjs_uint8 *rule,
                   const tjs_uint32 *table, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        const v128_t vRgbMask = wasm_i32x4_splat(0x00ffffff);
+        while(len >= 4) {
+            const uint16_t a0 = static_cast<uint16_t>(table[rule[0]]);
+            const uint16_t a1 = static_cast<uint16_t>(table[rule[1]]);
+            const uint16_t a2 = static_cast<uint16_t>(table[rule[2]]);
+            const uint16_t a3 = static_cast<uint16_t>(table[rule[3]]);
+            const v128_t s1Vec = wasm_v128_load(src1);
+            const v128_t s2Vec = wasm_v128_load(src2);
+            const v128_t dLo = wasm_u16x8_extend_low_u8x16(s1Vec);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(s2Vec);
+            const v128_t aLo = wasm_i16x8_make(a0, a0, a0, 0, a1, a1, a1, 0);
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t dHi = wasm_u16x8_extend_high_u8x16(s1Vec);
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(s2Vec);
+            const v128_t aHi = wasm_i16x8_make(a2, a2, a2, 0, a3, a3, a3, 0);
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(
+                dest,
+                wasm_v128_and(wasm_u8x16_narrow_i16x8(resLo, resHi), vRgbMask));
+            dest += 4;
+            src1 += 4;
+            src2 += 4;
+            rule += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 s1_, s1, s2;
     tjs_int opa;
     if(len > 0) {
@@ -4958,6 +5629,66 @@ TVP_GL_FUNC_DECL(void, TVPUnivTransBlend_d_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src1,
                   const tjs_uint32 *src2, const tjs_uint8 *rule,
                   const tjs_uint32 *table, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        while(len >= 4) {
+            const uint32_t o0 = table[rule[0]];
+            const uint32_t o1 = table[rule[1]];
+            const uint32_t o2 = table[rule[2]];
+            const uint32_t o3 = table[rule[3]];
+            const uint32_t a1_0 = src1[0] >> 24, a2_0 = src2[0] >> 24;
+            const uint32_t a1_1 = src1[1] >> 24, a2_1 = src2[1] >> 24;
+            const uint32_t a1_2 = src1[2] >> 24, a2_2 = src2[2] >> 24;
+            const uint32_t a1_3 = src1[3] >> 24, a2_3 = src2[3] >> 24;
+            const uint16_t al0 = TVPOpacityOnOpacityTable
+                [((a2_0 * o0) & 0xff00u) + ((a1_0 * (256u - o0)) >> 8)];
+            const uint16_t al1 = TVPOpacityOnOpacityTable
+                [((a2_1 * o1) & 0xff00u) + ((a1_1 * (256u - o1)) >> 8)];
+            const uint16_t al2 = TVPOpacityOnOpacityTable
+                [((a2_2 * o2) & 0xff00u) + ((a1_2 * (256u - o2)) >> 8)];
+            const uint16_t al3 = TVPOpacityOnOpacityTable
+                [((a2_3 * o3) & 0xff00u) + ((a1_3 * (256u - o3)) >> 8)];
+            const v128_t s1Vec = wasm_v128_load(src1);
+            const v128_t s2Vec = wasm_v128_load(src2);
+
+            const v128_t dLo = wasm_u16x8_extend_low_u8x16(s1Vec);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(s2Vec);
+            const v128_t aLo = wasm_i16x8_make(
+                al0, al0, al0, static_cast<int16_t>(o0), al1, al1, al1,
+                static_cast<int16_t>(o1));
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t dHi = wasm_u16x8_extend_high_u8x16(s1Vec);
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(s2Vec);
+            const v128_t aHi = wasm_i16x8_make(
+                al2, al2, al2, static_cast<int16_t>(o2), al3, al3, al3,
+                static_cast<int16_t>(o3));
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(dest, wasm_u8x16_narrow_i16x8(resLo, resHi));
+            dest += 4;
+            src1 += 4;
+            src2 += 4;
+            rule += 4;
+            len -= 4;
+        }
+    }
+#endif
     tjs_uint32 s1_, s2, s1, addr;
     tjs_uint32 a1, a2;
     tjs_int alpha;
@@ -5233,6 +5964,50 @@ TVP_GL_FUNC_DECL(void, TVPUnivTransBlend_a_c,
                  (tjs_uint32 * dest, const tjs_uint32 *src1,
                   const tjs_uint32 *src2, const tjs_uint8 *rule,
                   const tjs_uint32 *table, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4) {
+        const v128_t v0x00ff = wasm_i16x8_splat(0x00ff);
+        while(len >= 4) {
+            const int16_t o0 = static_cast<int16_t>(table[rule[0]]);
+            const int16_t o1 = static_cast<int16_t>(table[rule[1]]);
+            const int16_t o2 = static_cast<int16_t>(table[rule[2]]);
+            const int16_t o3 = static_cast<int16_t>(table[rule[3]]);
+            const v128_t s1Vec = wasm_v128_load(src1);
+            const v128_t s2Vec = wasm_v128_load(src2);
+
+            const v128_t dLo = wasm_u16x8_extend_low_u8x16(s1Vec);
+            const v128_t sLo = wasm_u16x8_extend_low_u8x16(s2Vec);
+            const v128_t aLo = wasm_i16x8_make(o0, o0, o0, o0, o1, o1, o1, o1);
+            const v128_t resLo = wasm_v128_and(
+                wasm_i16x8_add(
+                    dLo,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sLo, aLo),
+                                       wasm_i16x8_mul(dLo, aLo)),
+                        8)),
+                v0x00ff);
+
+            const v128_t dHi = wasm_u16x8_extend_high_u8x16(s1Vec);
+            const v128_t sHi = wasm_u16x8_extend_high_u8x16(s2Vec);
+            const v128_t aHi = wasm_i16x8_make(o2, o2, o2, o2, o3, o3, o3, o3);
+            const v128_t resHi = wasm_v128_and(
+                wasm_i16x8_add(
+                    dHi,
+                    wasm_u16x8_shr(
+                        wasm_i16x8_sub(wasm_i16x8_mul(sHi, aHi),
+                                       wasm_i16x8_mul(dHi, aHi)),
+                        8)),
+                v0x00ff);
+
+            wasm_v128_store(dest, wasm_u8x16_narrow_i16x8(resLo, resHi));
+            dest += 4;
+            src1 += 4;
+            src2 += 4;
+            rule += 4;
+            len -= 4;
+        }
+    }
+#endif
     {
         int ___index = 0;
         len -= (4 - 1);
@@ -11489,6 +12264,40 @@ TVP_GL_FUNC_DECL(void, TVPConvert24BitTo32Bit_c,
 
 TVP_GL_FUNC_DECL(void, TVPReverseRGB_c,
                  (tjs_uint32 * dest, const tjs_uint32 *buf, tjs_int len)) {
+#if defined(__wasm_simd128__)
+    if(len >= 4 && !(dest > buf && dest < buf + len)) {
+        while(len >= 16) {
+            const v128_t v0 = wasm_v128_load(buf);
+            const v128_t v1 = wasm_v128_load(buf + 4);
+            const v128_t v2 = wasm_v128_load(buf + 8);
+            const v128_t v3 = wasm_v128_load(buf + 12);
+            wasm_v128_store(
+                dest, wasm_i8x16_shuffle(v0, v0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9,
+                                         8, 11, 14, 13, 12, 15));
+            wasm_v128_store(
+                dest + 4, wasm_i8x16_shuffle(v1, v1, 2, 1, 0, 3, 6, 5, 4, 7, 10,
+                                             9, 8, 11, 14, 13, 12, 15));
+            wasm_v128_store(
+                dest + 8, wasm_i8x16_shuffle(v2, v2, 2, 1, 0, 3, 6, 5, 4, 7, 10,
+                                             9, 8, 11, 14, 13, 12, 15));
+            wasm_v128_store(
+                dest + 12, wasm_i8x16_shuffle(v3, v3, 2, 1, 0, 3, 6, 5, 4, 7,
+                                              10, 9, 8, 11, 14, 13, 12, 15));
+            dest += 16;
+            buf += 16;
+            len -= 16;
+        }
+        while(len >= 4) {
+            const v128_t v = wasm_v128_load(buf);
+            wasm_v128_store(
+                dest, wasm_i8x16_shuffle(v, v, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8,
+                                         11, 14, 13, 12, 15));
+            dest += 4;
+            buf += 4;
+            len -= 4;
+        }
+    }
+#endif
     int ___index = 0;
     tjs_uint32 c;
     len -= (8 - 1);

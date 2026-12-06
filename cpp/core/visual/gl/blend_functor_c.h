@@ -763,8 +763,11 @@ struct const_alpha_fill_blend_functor {
     const tjs_uint32 color_mid_;
     const tjs_int32 opa_;
     inline const_alpha_fill_blend_functor(tjs_int32 opa, tjs_int32 color) :
-        opa_(255 - opa), color_((color & 0xff00ff) * opa),
-        color_mid_((color & 0xff00) * opa) {}
+        opa_(255 - opa),
+        color_((static_cast<tjs_uint32>(color) & 0xff00ffu) *
+               static_cast<tjs_uint32>(opa)),
+        color_mid_((static_cast<tjs_uint32>(color) & 0xff00u) *
+                   static_cast<tjs_uint32>(opa)) {}
     inline tjs_uint32 operator()(tjs_uint32 d) const {
         return (d & 0xff000000) +
             ((((d & 0xff00ff) * opa_ + color_) >> 8) & 0xff00ff) +
@@ -793,9 +796,14 @@ struct const_alpha_fill_blend_a_functor {
     const tjs_int32 opa_;
     premulalpha_blend_a_ca_func func_;
     inline const_alpha_fill_blend_a_functor(tjs_int32 opa, tjs_int32 color) :
-        opa_(opa), color_((((((color & 0x00ff00) * opa) & 0x00ff0000) +
-                            (((color & 0xff00ff) * opa) & 0xff00ff00)) >>
-                           8)),
+        opa_(opa),
+        color_((((((static_cast<tjs_uint32>(color) & 0x00ff00u) *
+                   static_cast<tjs_uint32>(opa)) &
+                  0x00ff0000u) +
+                 (((static_cast<tjs_uint32>(color) & 0xff00ffu) *
+                   static_cast<tjs_uint32>(opa)) &
+                  0xff00ff00u)) >>
+                8)),
         opa_inv_(opa ^ 0xff) {}
     inline tjs_uint32 operator()(tjs_uint32 d) const {
         return func_(d, opa_, opa_inv_, color_);
