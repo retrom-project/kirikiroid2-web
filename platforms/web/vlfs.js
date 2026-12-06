@@ -79,6 +79,39 @@
         if (entry.kind === 'zip' && entry.zipSource.kind === 'content') return entry.zipSource.reader;
         return null;
     }
+    var READ_CONCURRENCY = 10;
+    var activeContentReads = 0;
+    var contentReadWaiters = [];
+    function acquireContentReadSlot(signal) {
+        if (signal && signal.aborted) return Promise.reject(new Error('CONTENT_IO_ABORTED'));
+        if (activeContentReads < READ_CONCURRENCY) {
+            activeContentReads++;
+            return Promise.resolve();
+        }
+        return new Promise(function (resolve, reject) {
+            var waiter = { resolve: resolve, reject: reject, signal: signal, onAbort: null };
+            if (signal) {
+                waiter.onAbort = function () {
+                    var idx = contentReadWaiters.indexOf(waiter);
+                    if (idx >= 0) contentReadWaiters.splice(idx, 1);
+                    reject(new Error('CONTENT_IO_ABORTED'));
+                };
+                signal.addEventListener('abort', waiter.onAbort, { once: true });
+            }
+            contentReadWaiters.push(waiter);
+        });
+    }
+    function releaseContentReadSlot() {
+        while (contentReadWaiters.length > 0) {
+            var next = contentReadWaiters.shift();
+            if (next.signal && next.onAbort) {
+                next.signal.removeEventListener('abort', next.onAbort);
+            }
+            next.resolve();
+            return;
+        }
+        activeContentReads--;
+    }
     function live(reader) { reader.tryReadInto(0, new Uint8Array(0)); }
     async function readContent(reader, pos, len, signal) {
         if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(len) || len < 0 ||
@@ -90,14 +123,57 @@
         if (signal && signal.aborted) abort();
         // No local deadline: the runtime reader bounds each network attempt and waits through outages.
         var work = (async function () {
-            var out = new Uint8Array(len), done = 0;
-            do {
+            var out = new Uint8Array(len);
+            if (len === 0) {
                 if (controller.signal.aborted) throw new Error('CONTENT_IO_ABORTED');
-                var end = Math.min(len, done + BLOCK_SIZE), part = out.subarray(done, end);
-                var count = await reader.readInto(pos + done, part, controller.signal);
-                if (count !== part.length) throw new Error('CONTENT_IO_LENGTH_MISMATCH');
-                done = end;
-            } while (done < len);
+                var zero = await reader.readInto(pos, out, controller.signal);
+                if (zero !== 0) throw new Error('CONTENT_IO_LENGTH_MISMATCH');
+                return out;
+            }
+            // Align slices to BLOCK_SIZE so each readInto hits a single content-io block,
+            // and pipeline across a shared READ_CONCURRENCY budget (10 blocks = 2.5 MiB)
+            // so >2 MiB reads keep two adaptive 2 MiB HTTP windows in flight while staying
+            // strictly inside AsyncConsumerService's 16-pending and 3 MiB output bounds.
+            var slices = [], done = 0;
+            while (done < len) {
+                var slicePos = pos + done;
+                var untilBlock = BLOCK_SIZE - (slicePos % BLOCK_SIZE);
+                var sliceLen = Math.min(len - done, untilBlock);
+                slices.push({ pos: slicePos, start: done, end: done + sliceLen });
+                done += sliceLen;
+            }
+            var next = 0, workers = Math.min(READ_CONCURRENCY, slices.length);
+            var run = async function () {
+                while (next < slices.length) {
+                    if (controller.signal.aborted) throw new Error('CONTENT_IO_ABORTED');
+                    var slice = slices[next++];
+                    if (activeContentReads < READ_CONCURRENCY) {
+                        activeContentReads++;
+                    } else {
+                        await acquireContentReadSlot(controller.signal);
+                    }
+                    try {
+                        if (controller.signal.aborted) throw new Error('CONTENT_IO_ABORTED');
+                        var part = out.subarray(slice.start, slice.end);
+                        var count = await reader.readInto(slice.pos, part, controller.signal);
+                        if (count !== part.length) throw new Error('CONTENT_IO_LENGTH_MISMATCH');
+                    } finally {
+                        releaseContentReadSlot();
+                    }
+                }
+            };
+            try {
+                if (workers === 1) {
+                    await run();
+                } else {
+                    var tasks = [];
+                    for (var w = 0; w < workers; w++) tasks.push(run());
+                    await Promise.all(tasks);
+                }
+            } catch (err) {
+                controller.abort();
+                throw err;
+            }
             return out;
         })();
         try { return await Promise.race([work, aborted]); }
@@ -776,10 +852,17 @@
                 live(reader);
                 if (f.pending) return null;
                 var count = Math.min(len, Math.max(0, e.size - f.pos));
-                if (e.kind !== 'content') return null;
+                var baseOffset = 0;
+                if (e.kind === 'zip') {
+                    if (e.method !== 0 || e.dataOffset < 0 ||
+                        e.dataOffset > reader.sizeBytes - e.size) return null;
+                    baseOffset = e.dataOffset;
+                } else if (e.kind !== 'content') {
+                    return null;
+                }
                 if (count > 16 * 1024 * 1024) return null;
                 var bytes = new Uint8Array(count);
-                var got = reader.tryReadInto(Math.min(f.pos, e.size), bytes);
+                var got = reader.tryReadInto(baseOffset + Math.min(f.pos, e.size), bytes);
                 if (got === null) return null;
                 if (got !== count) throw new Error('CONTENT_IO_LENGTH_MISMATCH');
                 f.pos += got; return bytes;

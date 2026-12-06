@@ -69,6 +69,16 @@ namespace motion {
             std::unordered_map<ttstr, PackedSourceAtlasEntry,
                                ttstr_hash, ttstr_equal> krkrSourceEntries;
         };
+
+#ifdef __EMSCRIPTEN__
+        iTVPTexture2D *lookupWebSharedWinTexture(
+            const PSB::PSBRawOwner *owner, const void *renderManager,
+            const ttstr &groupKey);
+        void storeWebSharedWinTexture(const PSB::PSBRawOwner *owner,
+                                      const void *renderManager,
+                                      const ttstr &groupKey,
+                                      iTVPTexture2D *texture);
+#endif
     } // namespace detail
 
     // In all four current binaries the ResourceManager registrar re-lists the

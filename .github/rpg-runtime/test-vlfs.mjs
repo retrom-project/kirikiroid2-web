@@ -55,4 +55,120 @@ const manifest=await fs.readFile(new URL('../../platforms/web/content-io-v1/CONT
 let listing='';
 for(const file of files.sort()){const bytes=await fs.readFile(new URL('../../platforms/web/content-io-v1/'+file,import.meta.url));listing+=file+'\n'+createHash('sha256').update(bytes).digest('hex')+'\n';}
 assert.equal(createHash('sha256').update(listing).digest('hex'),vlfs.contractSha256);assert.equal(manifest.trim(),vlfs.contractSha256);
+// Multi-block unaligned readContent: block-aligned slices, shared concurrency <= 10, exact bytes, abort & error cancellation.
+{
+ const BLOCK = 256 * 1024;
+ const totalSize = BLOCK * 14 + 12345;
+ const backing = new Uint8Array(totalSize);
+ for (let i = 0; i < backing.length; i++) backing[i] = (i * 31 + 17) & 0xff;
+ let inFlight = 0, maxInFlight = 0, failSlice = -1, abortedSignals = 0, callIndex = 0;
+ let holdGate = null;
+ const pipeReader = {
+  abi: 'content-io-v1', id: 'pipe-file', sizeBytes: totalSize,
+  tryReadInto(pos, out) { out.set(backing.subarray(pos, pos + out.length)); return out.length; },
+  async readInto(pos, out, signal) {
+   if (signal?.aborted) throw Error('CONTENT_IO_ABORTED');
+   if (out.length > 0) {
+    assert.equal(Math.floor(pos / BLOCK), Math.floor((pos + out.length - 1) / BLOCK), 'slice crossed BLOCK_SIZE');
+   }
+   const myCall = callIndex++;
+   inFlight++;
+   if (inFlight > maxInFlight) maxInFlight = inFlight;
+   const onAbort = () => { abortedSignals++; };
+   signal?.addEventListener('abort', onAbort, {once: true});
+   try {
+    if (holdGate) await holdGate;
+    else await new Promise((resolve, reject) => {
+     const timer = setTimeout(resolve, 2);
+     const cancel = () => { clearTimeout(timer); reject(Error('CONTENT_IO_ABORTED')); };
+     signal?.addEventListener('abort', cancel, {once: true});
+    });
+    if (signal?.aborted) throw Error('CONTENT_IO_ABORTED');
+    if (myCall === failSlice) throw Error('INJECTED_SLICE_ERROR');
+    out.set(backing.subarray(pos, pos + out.length));
+    return out.length;
+   } finally {
+    signal?.removeEventListener('abort', onAbort);
+    inFlight--;
+   }
+  },
+  async *stream(pos, len) { yield backing.subarray(pos, pos + len); }
+ };
+ vlfs.registerContent('/big.xp3', {fileId: pipeReader.id, sizeBytes: pipeReader.sizeBytes}, pipeReader);
+ const pfd = vlfs.open('/big.xp3', 0);
+ const startPos = BLOCK - 777;
+ const readLen = BLOCK * 12 + 1500;
+ vlfs.seek(pfd, startPos, 0);
+ const got = await vlfs.read(pfd, readLen);
+ assert.equal(got.length, readLen);
+ assert.deepEqual(got, backing.subarray(startPos, startPos + readLen));
+ assert.ok(maxInFlight >= 2 && maxInFlight <= 10, `expected 2 <= maxInFlight <= 10, got ${maxInFlight}`);
+
+ // Two concurrent multi-block reads share the module-level concurrency cap (<= 10 total).
+ maxInFlight = 0;
+ const pfd2 = vlfs.open('/big.xp3', 0);
+ vlfs.seek(pfd, startPos, 0);
+ vlfs.seek(pfd2, startPos, 0);
+ const [g1, g2] = await Promise.all([vlfs.read(pfd, readLen), vlfs.read(pfd2, readLen)]);
+ assert.deepEqual(g1, backing.subarray(startPos, startPos + readLen));
+ assert.deepEqual(g2, backing.subarray(startPos, startPos + readLen));
+ assert.ok(maxInFlight >= 8 && maxInFlight <= 10, `expected shared cap 8 <= maxInFlight <= 10, got ${maxInFlight}`);
+ vlfs.close(pfd2);
+
+ // Error in one slice aborts sibling slices cleanly.
+ failSlice = callIndex + 1;
+ abortedSignals = 0;
+ vlfs.seek(pfd, startPos, 0);
+ await assert.rejects(vlfs.read(pfd, readLen), /INJECTED_SLICE_ERROR/);
+ assert.ok(abortedSignals >= 1, 'expected sibling slices to be aborted on error');
+ failSlice = -1;
+
+ // Mid-transfer close aborts all in-flight slices.
+ let releaseHold;
+ holdGate = new Promise(r => { releaseHold = r; });
+ abortedSignals = 0;
+ vlfs.seek(pfd, startPos, 0);
+ const inflightRead = vlfs.read(pfd, readLen);
+ await Promise.resolve();
+ vlfs.close(pfd);
+ releaseHold();
+ await assert.rejects(inflightRead, /CONTENT_IO_ABORTED/);
+ assert.ok(abortedSignals >= 2, `expected >= 2 aborted slices, got ${abortedSignals}`);
+ holdGate = null;
+
+ // Stored ZIP entry over content-io-v1 uses synchronous readCached once dataOffset is resolved.
+ const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+ const nameBytes = new TextEncoder().encode('data.xp3');
+ const lfh = new Uint8Array(30 + nameBytes.length);
+ const lv = new DataView(lfh.buffer);
+ lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(8, 0, true);
+ lv.setUint32(18, payload.length, true); lv.setUint32(22, payload.length, true);
+ lv.setUint16(26, nameBytes.length, true); lfh.set(nameBytes, 30);
+ const cdh = new Uint8Array(46 + nameBytes.length);
+ const cv = new DataView(cdh.buffer);
+ cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+ cv.setUint16(10, 0, true); cv.setUint32(20, payload.length, true); cv.setUint32(24, payload.length, true);
+ cv.setUint16(28, nameBytes.length, true); cv.setUint32(42, 0, true); cdh.set(nameBytes, 46);
+ const eocd = new Uint8Array(22);
+ const ev = new DataView(eocd.buffer);
+ ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, 1, true); ev.setUint16(10, 1, true);
+ ev.setUint32(12, cdh.length, true); ev.setUint32(16, lfh.length + payload.length, true);
+ const zipBuf = new Uint8Array(lfh.length + payload.length + cdh.length + eocd.length);
+ zipBuf.set(lfh, 0); zipBuf.set(payload, lfh.length);
+ zipBuf.set(cdh, lfh.length + payload.length); zipBuf.set(eocd, lfh.length + payload.length + cdh.length);
+ let zipTryHits = 0;
+ const zipReader = {
+  abi: 'content-io-v1', id: 'zip-file', sizeBytes: zipBuf.length,
+  tryReadInto(pos, out) { if (out.length > 0) zipTryHits++; out.set(zipBuf.subarray(pos, pos + out.length)); return out.length; },
+  async readInto(pos, out) { out.set(zipBuf.subarray(pos, pos + out.length)); return out.length; },
+  async *stream(pos, len) { yield zipBuf.subarray(pos, pos + len); }
+ };
+ await vlfs.registerZipContent({fileId: zipReader.id, sizeBytes: zipReader.sizeBytes}, zipReader, 'raw-zip-key', {eagerDeflate: false});
+ const zfd = vlfs.open('/data.xp3', 0);
+ assert.equal(vlfs.readCached(zfd, 4), null); // dataOffset unresolved before first async read
+ assert.deepEqual(Array.from(await vlfs.read(zfd, 4)), [10, 20, 30, 40]);
+ assert.deepEqual(Array.from(vlfs.readCached(zfd, 4)), [50, 60, 70, 80]);
+ assert.equal(zipTryHits, 1);
+ vlfs.close(zfd);
+}
 console.log('test-vlfs: PASS');

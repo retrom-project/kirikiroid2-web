@@ -22,6 +22,10 @@
 #include "ncbind.hpp"
 #include "tjsUtils.h"
 #include "xp3filter.h"
+#ifdef __EMSCRIPTEN__
+#include "SysInitIntf.h"
+#include "WebPsbSharedCache.h"
+#endif
 
 #define LOGGER spdlog::get("plugin")
 
@@ -121,14 +125,40 @@ namespace {
     // native boundary has no lock: replacement concurrent with load is a data
     // race and must not be hidden behind a portable mutex or snapshot.
     PSB::PSBFile::OwnerFilter emotePSBDecryptFilter;
+#ifdef __EMSCRIPTEN__
+    bool emotePSBDecryptFilterCacheable = true;
+
+    using WebPsbCache = motion::detail::WebPsbSharedCache<
+        ttstr, PSB::PSBFile, motion::detail::WinSourceTextureEntry,
+        motion::detail::ttstr_hash, motion::detail::ttstr_equal>;
+
+    WebPsbCache &webPsbSharedCache() {
+        static WebPsbCache cache;
+        return cache;
+    }
+
+    void clearWebPsbSharedCacheAtExit() {
+        webPsbSharedCache().clear();
+    }
+
+    tTVPAtExit webPsbSharedCacheAtExit(TVP_ATEXIT_PRI_SHUTDOWN,
+                                       &clearWebPsbSharedCacheAtExit);
+#endif
 
     void replaceEmotePSBDecryptFilter_guess(
-        const PSB::PSBFile::OwnerFilter &filter) {
+        const PSB::PSBFile::OwnerFilter &filter,
+        bool cacheable = false) {
         // Both native standard-library implementations copy-construct a
         // temporary before swapping it with the process-global object, then
         // destroy the former target.  A throwing copy therefore leaves the old
         // filter intact; successful replacement destroys it before return.
         emotePSBDecryptFilter = filter;
+#ifdef __EMSCRIPTEN__
+        emotePSBDecryptFilterCacheable = cacheable;
+        webPsbSharedCache().clear();
+#else
+        (void)cacheable;
+#endif
     }
 
     PSB::PSBFile::OwnerFilter makeEmotePSBDecryptSeedFilter(
@@ -289,7 +319,7 @@ tjs_error motion::ResourceManager::setEmotePSBDecryptSeed(tTJSVariant *,
     }
     const tjs_int64 seed = static_cast<tjs_int64>(*p[0]);
     const auto filter = makeEmotePSBDecryptSeedFilter(seed);
-    replaceEmotePSBDecryptFilter_guess(filter);
+    replaceEmotePSBDecryptFilter_guess(filter, true);
     return TJS_S_OK;
 }
 
@@ -303,9 +333,25 @@ tjs_error motion::ResourceManager::setEmotePSBDecryptFunc(tTJSVariant *,
         return TJS_E_BADPARAMCOUNT;
     }
     const auto filter = makeEmotePSBDecryptFuncFilter(*p[0]);
-    replaceEmotePSBDecryptFilter_guess(filter);
+    replaceEmotePSBDecryptFilter_guess(filter, false);
     return TJS_S_OK;
 }
+
+#ifdef __EMSCRIPTEN__
+iTVPTexture2D *motion::detail::lookupWebSharedWinTexture(
+    const PSB::PSBRawOwner *owner, const void *renderManager,
+    const ttstr &groupKey) {
+    return webPsbSharedCache().findTexture<iTVPTexture2D *>(
+        owner, renderManager, groupKey);
+}
+
+void motion::detail::storeWebSharedWinTexture(const PSB::PSBRawOwner *owner,
+                                              const void *renderManager,
+                                              const ttstr &groupKey,
+                                              iTVPTexture2D *texture) {
+    webPsbSharedCache().storeTexture(owner, renderManager, groupKey, texture);
+}
+#endif
 
 tTJSVariant motion::ResourceManager::load(ttstr path) {
     // All four current loaders first replace the input with
@@ -320,10 +366,23 @@ tTJSVariant motion::ResourceManager::load(ttstr path) {
         selected = cached->second.file;
     } else {
         if(!TVPIsExistentStorage(path)) {
+#ifdef __EMSCRIPTEN__
+            webPsbSharedCache().evictKey(path);
+#endif
             TVPThrowExceptionMessage(
                 TJS_W("Motion::ResourceManager: file not found '%1'."), path);
         }
 
+#ifdef __EMSCRIPTEN__
+        int sharedSpec = 0;
+        if(emotePSBDecryptFilterCacheable &&
+           webPsbSharedCache().findByKey(path, selected, sharedSpec)) {
+            if(sharedSpec != 0) {
+                _spec = sharedSpec;
+            }
+            _loadedModules[path].file = selected;
+        } else {
+#endif
         PSB::PSBFile loaded;
         // The references pass the process-global lvalue directly.  There is no
         // per-load std::function copy, atomic snapshot, or synchronization.
@@ -340,12 +399,15 @@ tTJSVariant motion::ResourceManager::load(ttstr path) {
                 TJS_W("this psb file is not motion file: %1"), path);
         }
 
+        tjs_int moduleSpec = 0;
         const char *spec = root.GetDictionaryValueStrict("spec").GetString();
         if(spec != nullptr && std::strcmp(spec, "krkr") == 0) {
             _spec = 1;
+            moduleSpec = 1;
         }
         if(spec != nullptr && std::strcmp(spec, "win") == 0) {
             _spec = 2;
+            moduleSpec = 2;
         }
         if(_spec == 0) {
             // The label raw node stays alive while its ttstr is constructed;
@@ -372,6 +434,18 @@ tTJSVariant motion::ResourceManager::load(ttstr path) {
         // constructs the mapped record, then copies selected into its file.
         selected = loaded.Transfer_guess();
         _loadedModules[path].file = selected;
+#ifdef __EMSCRIPTEN__
+        if(emotePSBDecryptFilterCacheable && moduleSpec != 0 &&
+           selected.GetOwner() != nullptr &&
+           selected.GetOwner()->GetSize() > 0) {
+            webPsbSharedCache().insert(
+                path, selected.GetOwner(), selected, moduleSpec,
+                static_cast<std::size_t>(selected.GetOwner()->GetSize()));
+        }
+        }
+#else
+        (void)moduleSpec;
+#endif
     }
 
     // Both hit and miss paths construct a fresh dispatch directly from
