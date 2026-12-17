@@ -80,13 +80,6 @@ public:
     [[nodiscard]] const ttstr &GetFontName() const { return FontName; }
 
     tjs_int GetHeight() { return Height; }
-    [[nodiscard]] tjs_int GetLineHeight() const {
-        // The requested EM size is not the physical font cell height. A
-        // caller allocating a text image also needs ascent and descent.
-        const auto &metrics = FTFace->size->metrics;
-        const tjs_int height = FT_PosToInt(metrics.ascender - metrics.descender);
-        return height > metrics.y_ppem ? height : metrics.y_ppem;
-    }
     void SetHeight(int height);
 
     void SetOption(tjs_uint32 opt) { Options |= opt; }

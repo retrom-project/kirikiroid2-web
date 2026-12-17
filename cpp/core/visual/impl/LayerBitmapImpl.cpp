@@ -1447,7 +1447,6 @@ void tTVPNativeBaseBitmap::GetTextSize(const ttstr &text) {
 
     if(text != CachedText) {
         CachedText = text;
-        tjs_int height = std::abs(Font.Height);
 
         if(PrerenderedFont) {
             tjs_uint width = 0;
@@ -1461,14 +1460,11 @@ void tTVPNativeBaseBitmap::GetTextSize(const ttstr &text) {
                     tjs_int w, h;
                     GetCurrentRasterizer()->GetTextExtent(*buf, w, h);
                     width += w;
-#ifdef __EMSCRIPTEN__
-                    height = std::max(height, h);
-#endif
                 }
                 buf++;
             }
             TextWidth = width;
-            TextHeight = height;
+            TextHeight = std::abs(Font.Height);
         } else {
             tjs_uint width = 0;
             const tjs_char *buf = text.c_str();
@@ -1477,13 +1473,10 @@ void tTVPNativeBaseBitmap::GetTextSize(const ttstr &text) {
                 tjs_int w, h;
                 GetCurrentRasterizer()->GetTextExtent(*buf, w, h);
                 width += w;
-#ifdef __EMSCRIPTEN__
-                height = std::max(height, h);
-#endif
                 buf++;
             }
             TextWidth = width;
-            TextHeight = height;
+            TextHeight = std::abs(Font.Height);
         }
     }
 }
