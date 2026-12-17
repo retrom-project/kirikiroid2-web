@@ -19,6 +19,97 @@ std::uint32_t Number(const std::uint8_t *data, unsigned size, bool bigendian) {
     return value;
 }
 
+void PutNumber(std::uint8_t *data, unsigned size, std::uint32_t value,
+               bool bigendian) {
+    for(unsigned i = 0; i < size; ++i) {
+        const unsigned index = bigendian ? size - i - 1 : i;
+        data[index] = static_cast<std::uint8_t>(value & 0xffu);
+        value >>= 8;
+    }
+}
+
+class StreamCryptWriter final : public Writer {
+    std::unique_ptr<Writer> sink;
+    std::unique_ptr<BasicCryptFilter> filter;
+    std::vector<std::uint8_t> scratch;
+
+public:
+    StreamCryptWriter(std::unique_ptr<Writer> writer, const Options &options) :
+        sink(std::move(writer)) {
+        if(options.cryptmode >= 1 && options.cryptmode <= 6) {
+            const auto &iv = options.outeriv.empty() ? options.iv : options.outeriv;
+            filter = std::make_unique<BasicCryptFilter>(options.seed, iv,
+                                                       options.cryptmode);
+        }
+    }
+
+    std::size_t Write(const void *buffer, std::size_t size) override {
+        if(!filter)
+            return sink->Write(buffer, size);
+        if(scratch.size() < size)
+            scratch.resize(size * 2);
+        std::memcpy(scratch.data(), buffer, size);
+        filter->Transform(scratch.data(), size);
+        return sink->Write(scratch.data(), size);
+    }
+
+    void SetBlockSize(std::size_t size) override { sink->SetBlockSize(size); }
+};
+
+class LZ4CompressStream final : public Writer {
+    std::unique_ptr<Writer> sink;
+    std::array<std::vector<char>, 2> input;
+    std::vector<char> packed;
+    LZ4_stream_t encode{};
+    int current = 1;
+    int blockSize = 0;
+    int packedLimit = 0;
+
+public:
+    explicit LZ4CompressStream(std::unique_ptr<Writer> writer) :
+        sink(std::move(writer)) {
+        LZ4_resetStream(&encode);
+    }
+
+    void SetBlockSize(std::size_t size) override {
+        sink->SetBlockSize(size);
+        current = 1;
+        blockSize = static_cast<int>(size);
+        packedLimit = LZ4_compressBound(blockSize);
+        input[0].resize(size);
+        input[1].resize(size);
+        packed.resize(static_cast<std::size_t>(packedLimit) + 2);
+    }
+
+    std::size_t Write(const void *buffer, std::size_t size) override {
+        if(!size || !blockSize)
+            return 0;
+        const auto *bytes = static_cast<const char *>(buffer);
+        std::size_t written = 0;
+        while(written < size) {
+            const auto chunk =
+                std::min(size - written, static_cast<std::size_t>(blockSize));
+            current = 1 - current;
+            std::memmove(input[current].data(), bytes + written, chunk);
+            if(chunk < static_cast<std::size_t>(blockSize))
+                std::memset(input[current].data() + chunk, 0,
+                            static_cast<std::size_t>(blockSize) - chunk);
+            const int count = LZ4_compress_fast_continue(
+                &encode, input[current].data(), packed.data() + 2,
+                static_cast<int>(chunk), packedLimit, 1);
+            if(count <= 0 || count > 0xffff)
+                return 0;
+            PutNumber(reinterpret_cast<std::uint8_t *>(packed.data()), 2,
+                      static_cast<std::uint32_t>(count), false);
+            const auto packedSize = static_cast<std::size_t>(count) + 2;
+            if(sink->Write(packed.data(), packedSize) != packedSize)
+                return 0;
+            written += chunk;
+        }
+        return written;
+    }
+};
+
 class StreamCryptReaderWriter final : public Reader {
     std::unique_ptr<Reader> source;
     std::unique_ptr<BasicCryptFilter> filter;
@@ -93,6 +184,11 @@ void ReadExact(Reader &reader, void *buffer, std::size_t size) {
         throw std::runtime_error("malformed data");
 }
 
+void WriteExact(Writer &writer, const void *buffer, std::size_t size) {
+    if(size && writer.Write(buffer, size) != size)
+        throw std::runtime_error("write error");
+}
+
 void ReadHeader(Reader &reader, Options &options) {
     std::array<std::uint8_t, 16> header;
     ReadExact(reader, header.data(), header.size());
@@ -118,6 +214,29 @@ void ReadHeader(Reader &reader, Options &options) {
     options = std::move(parsed);
 }
 
+void WriteHeader(Writer &writer, Options &options) {
+    if(!options.seed)
+        options.seed = 0x00534a54u;
+    if(options.iv.size() > 0xffffu)
+        throw std::runtime_error("iv too large");
+    std::array<std::uint8_t, 16> header{};
+    std::memcpy(header.data(), options.bigendian ? "TJS\\" : "TJS/", 4);
+    header[4] = options.compress == 1 ? '4' : 'n';
+    if(options.compress != 1)
+        options.compress = 0;
+    header[5] = 's';
+    header[6] = '0';
+    header[7] = 0;
+    PutNumber(header.data() + 8, 4, options.seed, options.bigendian);
+    PutNumber(header.data() + 12, 2,
+              static_cast<std::uint32_t>(options.cryptmode), options.bigendian);
+    PutNumber(header.data() + 14, 2,
+              static_cast<std::uint32_t>(options.iv.size()), options.bigendian);
+    WriteExact(writer, header.data(), header.size());
+    if(!options.iv.empty())
+        WriteExact(writer, options.iv.data(), options.iv.size());
+}
+
 std::unique_ptr<Reader> MakeReadFilters(std::unique_ptr<Reader> source,
                                       const Options &options) {
     if(options.cryptmode)
@@ -125,6 +244,15 @@ std::unique_ptr<Reader> MakeReadFilters(std::unique_ptr<Reader> source,
     if(options.compress)
         source = std::make_unique<LZ4DecompressStream>(std::move(source));
     return source;
+}
+
+std::unique_ptr<Writer> MakeWriteFilters(std::unique_ptr<Writer> sink,
+                                         const Options &options) {
+    if(options.cryptmode)
+        sink = std::make_unique<StreamCryptWriter>(std::move(sink), options);
+    if(options.compress == 1)
+        sink = std::make_unique<LZ4CompressStream>(std::move(sink));
+    return sink;
 }
 
 ArchiveStreamBuf::ArchiveStreamBuf(Reader &reader, std::size_t blockSize) :
@@ -141,6 +269,38 @@ ArchiveStreamBuf::int_type ArchiveStreamBuf::underflow() {
         return traits_type::eof();
     setg(buffer.data(), buffer.data(), buffer.data() + count);
     return traits_type::to_int_type(*gptr());
+}
+
+ArchiveOutStreamBuf::ArchiveOutStreamBuf(Writer &writer, std::size_t blockSize) :
+    sink(writer), buffer(blockSize) {
+    sink.SetBlockSize(blockSize);
+    setp(buffer.data(), buffer.data() + buffer.size());
+}
+
+ArchiveOutStreamBuf::~ArchiveOutStreamBuf() {
+    FlushBuffer();
+}
+
+bool ArchiveOutStreamBuf::FlushBuffer() {
+    const auto count = static_cast<std::size_t>(pptr() - pbase());
+    if(!count)
+        return true;
+    setp(buffer.data(), buffer.data() + buffer.size());
+    return sink.Write(buffer.data(), count) == count;
+}
+
+ArchiveOutStreamBuf::int_type ArchiveOutStreamBuf::overflow(int_type ch) {
+    if(!FlushBuffer())
+        return traits_type::eof();
+    if(!traits_type::eq_int_type(ch, traits_type::eof())) {
+        *pptr() = traits_type::to_char_type(ch);
+        pbump(1);
+    }
+    return traits_type::not_eof(ch);
+}
+
+int ArchiveOutStreamBuf::sync() {
+    return FlushBuffer() ? 0 : -1;
 }
 
 } // namespace DataPack

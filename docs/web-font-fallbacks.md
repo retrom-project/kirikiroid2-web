@@ -29,18 +29,15 @@ return a face count.
 
 ## Cell height and baseline
 
-Some callers allocate a temporary Layer of `font.getTextHeight(text)` pixels
-and draw at its origin. Nominal EM size and vertical-writing advance do not
-describe the physical height of that text cell.
+`Font.getTextHeight(text)` and escapement height follow the canonical
+Kirikiroid2 / KiriKiri contract (`std::abs(Font.Height)`) on both bitmap-backed
+and standalone `Font` objects. Returning inflated `hhea` line metrics
+(`ascender - descender`, ~1.45×–1.48× EM on Noto Sans CJK / Source Han Sans)
+shifts vertically centered KAG3 UI text such as `NameLayer` (`y = (height -
+font.getTextHeight(text)) \ 2`) flush against the top border of its frame.
 
-For Web FreeType fonts, measurement uses the scaled ascent minus descent,
-at least the requested pixel size. Bitmap-backed and standalone Font objects
-use the same measurement. Actual prerendered items retain their existing
-nominal height; missing items use the rasterizer's measured height. Escapement
-height uses the same result. `font.height`, glyph pixels and horizontal
-advances remain independent of this physical cell height.
-
-Web layout ascent is rounded upward to an integral pixel before rasterization.
+Web layout ascent uses the font's declared ideographic EM box (`BASE` / `OS/2`
+`sTypoAscender`) rounded upward to an integral pixel before rasterization.
 Hinting can round a top bearing upward too; truncating the baseline can
 otherwise discard a top scanline at a valid caller origin. This is one baseline
 per font size, not a per-character translation. Caller clipping is still

@@ -24,6 +24,42 @@ WIN32Dialog.WIN32Dialog = function(target) { _eventTarget = target; };
 WIN32Dialog.finalize = function() { _eventTarget = null; };
 WIN32Dialog._eventTarget = null;
 WIN32Dialog.modeless = false;
+// Browser messageBox aligns with Win32 WIN32Dialog.messageBox(win, text, caption, type)
+// while returning Win32 ID* result codes over the interactive Web confirm/alert bridge.
+WIN32Dialog.messageBox = function(win, text, caption, type = 0) {
+    if (typeof win == "String" && type === void) {
+        type = caption === void ? 0 : caption;
+        caption = text;
+        text = win;
+    }
+    var msg = text === void || text === null ? "" : (string)text;
+    var cap = caption === void || caption === null ? "" : (string)caption;
+    var buttons = (+type) & WIN32Dialog.MB_TYPEMASK;
+    if (buttons == WIN32Dialog.MB_OK) {
+        System.inform(msg, cap);
+        return WIN32Dialog.IDOK;
+    }
+    if (buttons == WIN32Dialog.MB_OKCANCEL) {
+        return System.inform(msg, cap, 2) == 0 ? WIN32Dialog.IDOK : WIN32Dialog.IDCANCEL;
+    }
+    if (buttons == WIN32Dialog.MB_YESNO) {
+        return System.inform(msg, cap, ["Yes", "No"]) == 0 ? WIN32Dialog.IDYES : WIN32Dialog.IDNO;
+    }
+    if (buttons == WIN32Dialog.MB_YESNOCANCEL) {
+        return System.inform(msg, cap, ["Yes", "Cancel"]) == 0 ? WIN32Dialog.IDYES : WIN32Dialog.IDCANCEL;
+    }
+    if (buttons == WIN32Dialog.MB_RETRYCANCEL) {
+        return System.inform(msg, cap, ["Retry", "Cancel"]) == 0 ? WIN32Dialog.IDRETRY : WIN32Dialog.IDCANCEL;
+    }
+    if (buttons == WIN32Dialog.MB_ABORTRETRYIGNORE) {
+        return System.inform(msg, cap, ["Retry", "Abort"]) == 0 ? WIN32Dialog.IDRETRY : WIN32Dialog.IDABORT;
+    }
+    if (buttons == WIN32Dialog.MB_CANCELTRYCONTINUE) {
+        return System.inform(msg, cap, ["Continue", "Cancel"]) == 0 ? WIN32Dialog.IDCONTINUE : WIN32Dialog.IDCANCEL;
+    }
+    System.inform(msg, cap);
+    return WIN32Dialog.IDOK;
+};
 // No Windows common-control registration occurs on this platform.
 WIN32Dialog.initCommonControlsEx = function(flags) { return false; };
 class WIN32DialogHeader {

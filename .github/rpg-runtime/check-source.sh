@@ -13,6 +13,7 @@ node --check platforms/web/confirm-dialog.js
 python3 .github/rpg-runtime/test-display-monitors.py
 python3 .github/rpg-runtime/test-window-placement.py
 python3 .github/rpg-runtime/test-plugin-module-name.py
+python3 .github/rpg-runtime/test-host-resource-overlay.py
 python3 .github/rpg-runtime/test-web-psb-header.py
 python3 .github/rpg-runtime/test-web-psb-shared-cache.py
 python3 .github/rpg-runtime/test-font-candidates.py
@@ -21,6 +22,7 @@ python3 .github/rpg-runtime/test-font-baseline.py
 python3 .github/rpg-runtime/test-font-cell-height.py
 python3 .github/rpg-runtime/test-window-presentation.py
 python3 .github/rpg-runtime/test-render-flip.py
+python3 .github/rpg-runtime/test-software-quad-clip.py
 python3 .github/rpg-runtime/test-layered-window.py
 python3 .github/rpg-runtime/test-sqlite.py
 node tests/web/sqlite_vlfs_publish.test.mjs

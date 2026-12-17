@@ -7,6 +7,7 @@ typedef cocos2d::Texture2D::PixelFormat CCPixelFormat;
 #include "tvpgl.h"
 #include <assert.h>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include "ThreadIntf.h"
 #include "argb.h"
@@ -2935,11 +2936,6 @@ static int cvFlags[4] = {
 };
 #endif
 
-static double tTVPPointD_distQ(const tTVPPointD &p0, const tTVPPointD &p1) {
-    double dx = p0.x - p1.x, dy = p0.y - p1.y;
-    return dx * dx + dy * dy;
-}
-
 static bool isDoubleEqual(double a, double b) {
     a -= b;
     if(a < 0)
@@ -2947,12 +2943,54 @@ static bool isDoubleEqual(double a, double b) {
     return a < 0.001;
 }
 
-static bool checkQuadSquared(const tTVPPointD *p) {
-    double d01 = tTVPPointD_distQ(p[0], p[1]);
-    double d23 = tTVPPointD_distQ(p[2], p[3]);
-    double d12 = tTVPPointD_distQ(p[1], p[2]);
-    double d03 = tTVPPointD_distQ(p[0], p[3]);
-    return isDoubleEqual(d01, d23) && isDoubleEqual(d12, d03);
+static bool isParallelogramQuad(const tTVPPointD &lt, const tTVPPointD &rt,
+                                const tTVPPointD &rb, const tTVPPointD &lb) {
+    // Vertices form an affine parallelogram iff lt + rb == rt + lb.
+    return isDoubleEqual(lt.x + rb.x, rt.x + lb.x) &&
+        isDoubleEqual(lt.y + rb.y, rt.y + lb.y);
+}
+
+static bool computeClippedQuadBounds(const tTVPPointD &p0,
+                                     const tTVPPointD &p1,
+                                     const tTVPPointD &p2,
+                                     const tTVPPointD &p3,
+                                     const tTVPRect &rcclip,
+                                     tTVPRect &rcdest) {
+    const double xs[4] = { p0.x, p1.x, p2.x, p3.x };
+    const double ys[4] = { p0.y, p1.y, p2.y, p3.y };
+    double minX = xs[0], maxX = xs[0];
+    double minY = ys[0], maxY = ys[0];
+    for(int i = 1; i < 4; ++i) {
+        if(xs[i] < minX)
+            minX = xs[i];
+        if(xs[i] > maxX)
+            maxX = xs[i];
+        if(ys[i] < minY)
+            minY = ys[i];
+        if(ys[i] > maxY)
+            maxY = ys[i];
+    }
+    if(!std::isfinite(minX) || !std::isfinite(maxX) || !std::isfinite(minY) ||
+       !std::isfinite(maxY)) {
+        rcdest = rcclip;
+        return rcdest.get_width() > 0 && rcdest.get_height() > 0;
+    }
+    const double clipLeft = static_cast<double>(rcclip.left);
+    const double clipTop = static_cast<double>(rcclip.top);
+    const double clipRight = static_cast<double>(rcclip.right);
+    const double clipBottom = static_cast<double>(rcclip.bottom);
+    const double flMinX = std::max(clipLeft, std::floor(minX));
+    const double flMinY = std::max(clipTop, std::floor(minY));
+    const double ceMaxX = std::min(clipRight, std::ceil(maxX));
+    const double ceMaxY = std::min(clipBottom, std::ceil(maxY));
+    if(flMinX >= ceMaxX || flMinY >= ceMaxY) {
+        return false;
+    }
+    rcdest.left = static_cast<tjs_int>(flMinX);
+    rcdest.top = static_cast<tjs_int>(flMinY);
+    rcdest.right = static_cast<tjs_int>(ceMaxX);
+    rcdest.bottom = static_cast<tjs_int>(ceMaxY);
+    return true;
 }
 
 static iTVPTexture2D *(*_createStaticTexture2D)(tTVPBitmap *bmp,
@@ -4057,6 +4095,13 @@ public:
                 return;
             }
 #ifndef KRKR2_NO_OPENCV
+            tTVPRect rcdest;
+            if(!computeClippedQuadBounds(dstpt[0], dstpt[1], dstpt[5], dstpt[2],
+                                         rcclip, rcdest)) {
+                recordSoftwareAffineDiagnostics("quad-skip", method);
+                return;
+            }
+
             const uint8_t *sdata;
             int spitch = src->GetPitch();
             sdata = (const uint8_t *)src->GetPixelData();
@@ -4069,10 +4114,10 @@ public:
                 cv::Point2f(srcpt[2].x, srcpt[2].y + 1),
             };
             cv::Point2f pts_dst[] = {
-                cv::Point2f(dstpt[0].x - rcclip.left, dstpt[0].y - rcclip.top),
-                cv::Point2f(dstpt[1].x - rcclip.left, dstpt[1].y - rcclip.top),
-                cv::Point2f(dstpt[5].x - rcclip.left, dstpt[5].y - rcclip.top),
-                cv::Point2f(dstpt[2].x - rcclip.left, dstpt[2].y - rcclip.top),
+                cv::Point2f(dstpt[0].x - rcdest.left, dstpt[0].y - rcdest.top),
+                cv::Point2f(dstpt[1].x - rcdest.left, dstpt[1].y - rcdest.top),
+                cv::Point2f(dstpt[5].x - rcdest.left, dstpt[5].y - rcdest.top),
+                cv::Point2f(dstpt[2].x - rcdest.left, dstpt[2].y - rcdest.top),
             };
 
             cv::Mat src_img;
@@ -4091,17 +4136,24 @@ public:
                     if(++y > rcsrc.bottom)
                         rcsrc.bottom = y;
                 }
+                tjs_int sw = src->GetWidth(), sh = src->GetHeight();
+                if(rcsrc.left < 0)
+                    rcsrc.left = 0;
+                if(rcsrc.top < 0)
+                    rcsrc.top = 0;
+                if(rcsrc.right > sw)
+                    rcsrc.right = sw;
+                if(rcsrc.bottom > sh)
+                    rcsrc.bottom = sh;
+                if(rcsrc.left >= rcsrc.right || rcsrc.top >= rcsrc.bottom) {
+                    return;
+                }
                 sdata += rcsrc.top * spitch + rcsrc.left * 4;
                 for(int i = 0; i < 4; ++i) {
                     cv::Point2f &pt = pts_src[i];
                     pt.x -= rcsrc.left;
                     pt.y -= rcsrc.top;
                 }
-                tjs_int sw = src->GetWidth(), sh = src->GetHeight();
-                if(rcsrc.get_width() > sw)
-                    rcsrc.set_width(sw);
-                if(rcsrc.get_height() > sh)
-                    rcsrc.set_height(sh);
                 src_img = cv::Mat(rcsrc.get_height(), rcsrc.get_width(),
                                   CV_8UC4, (void *)sdata, spitch);
             } else {
@@ -4109,11 +4161,15 @@ public:
                                   (void *)sdata, spitch);
             }
 
-            cv::Mat dst_img;
-            cv::Size dst_size(rcclip.get_width(), rcclip.get_height());
+            cv::Size dst_size(rcdest.get_width(), rcdest.get_height());
+            iTVPTexture2D *tmp =
+                getTempTexture(dst_size.width, dst_size.height);
+            cv::Mat dst_img(dst_size.height, dst_size.width, CV_8UC4,
+                            tmp->GetScanLineForWrite(0), tmp->GetPitch());
             const char *softwareAffinePath = "quad-temp-perspective-dorender";
 #ifdef USE_CV_AFFINE
-            if(isSrcRect && checkQuadSquared(dstpt)) {
+            if(isSrcRect &&
+               isParallelogramQuad(dstpt[0], dstpt[1], dstpt[5], dstpt[2])) {
                 cv::Mat affine_matrix =
                     cv::getAffineTransform(pts_src, pts_dst);
                 cv::warpAffine(src_img, dst_img, affine_matrix, dst_size,
@@ -4128,9 +4184,6 @@ public:
                                     dst_size, cvFlags[StretchType]);
             }
 
-            iTVPTexture2D *tmp = new tTVPSoftwareTexture2D_static(
-                dst_img.ptr(0), dst_img.step1(0), dst_size.width,
-                dst_size.height, TVPTextureFormat::RGBA);
             tTVPRect rc(0, 0, dst_size.width, dst_size.height);
 
             recordSoftwareAffineDiagnostics(softwareAffinePath, method);
@@ -4139,9 +4192,8 @@ public:
                     *reinterpret_cast<const tjs_uint32 *>(dst_img.ptr(0)));
             }
             ((tTVPRenderMethod_Software *)method)
-                ->DoRender(target, rcclip, target, rcclip, tmp, rc, nullptr,
+                ->DoRender(target, rcdest, target, rcdest, tmp, rc, nullptr,
                            rc);
-            tmp->Release();
 #else
             (void)method; (void)target; (void)rcclip; (void)src;
 #endif
@@ -5195,10 +5247,10 @@ public:
 
             if(isSrcRect)
                 do {
-                    tTVPRect dstrect(dstpt[0].x, dstpt[0].y, dstpt[2].x,
-                                     dstpt[2].y);
-                    tTVPRect refrect(srcpt[0].x, srcpt[0].y, srcpt[2].x,
-                                     srcpt[2].y);
+                    tTVPRect dstrect(dstpt[0].x, dstpt[0].y, dstpt[3].x,
+                                     dstpt[3].y);
+                    tTVPRect refrect(srcpt[0].x, srcpt[0].y, srcpt[3].x,
+                                     srcpt[3].y);
                     if(dstrect.left > dstrect.right ||
                        dstrect.top > dstrect.bottom ||
                        refrect.left > refrect.right ||
@@ -5245,44 +5297,49 @@ public:
                 } while(false);
             if(!processed) {
 #ifndef KRKR2_NO_OPENCV
-                const uint8_t *sdata;
-                int spitch = src->GetPitch();
-                sdata = (const uint8_t *)src->GetPixelData();
-                cv::Mat src_img(src->GetHeight(), src->GetWidth(), CV_8UC4,
-                                (void *)sdata, spitch);
-                cv::Mat dst_img;
-                cv::Size dst_size(rcclip.get_width(), rcclip.get_height());
+                tTVPRect rcdest;
+                if(computeClippedQuadBounds(dstpt[0], dstpt[1], dstpt[3],
+                                            dstpt[2], rcclip, rcdest)) {
+                    const uint8_t *sdata;
+                    int spitch = src->GetPitch();
+                    sdata = (const uint8_t *)src->GetPixelData();
+                    cv::Mat src_img(src->GetHeight(), src->GetWidth(), CV_8UC4,
+                                    (void *)sdata, spitch);
+                    cv::Size dst_size(rcdest.get_width(), rcdest.get_height());
+                    iTVPTexture2D *tmp =
+                        getTempTexture(dst_size.width, dst_size.height);
+                    cv::Mat dst_img(dst_size.height, dst_size.width, CV_8UC4,
+                                    tmp->GetScanLineForWrite(0),
+                                    tmp->GetPitch());
 
-                cv::Point2f pts_src[] = {
-                    cv::Point2f(srcpt[0].x, srcpt[0].y),
-                    cv::Point2f(srcpt[1].x + 1, srcpt[1].y),
-                    cv::Point2f(srcpt[3].x + 1, srcpt[3].y + 1),
-                    cv::Point2f(srcpt[2].x, srcpt[2].y + 1)
-                };
-                cv::Point2f pts_dst[] = { cv::Point2f(dstpt[0].x - rcclip.left,
-                                                      dstpt[0].y - rcclip.top),
-                                          cv::Point2f(dstpt[1].x - rcclip.left,
-                                                      dstpt[1].y - rcclip.top),
-                                          cv::Point2f(dstpt[3].x - rcclip.left,
-                                                      dstpt[3].y - rcclip.top),
-                                          cv::Point2f(dstpt[2].x - rcclip.left,
-                                                      dstpt[2].y -
-                                                          rcclip.top) };
+                    cv::Point2f pts_src[] = {
+                        cv::Point2f(srcpt[0].x, srcpt[0].y),
+                        cv::Point2f(srcpt[1].x + 1, srcpt[1].y),
+                        cv::Point2f(srcpt[3].x + 1, srcpt[3].y + 1),
+                        cv::Point2f(srcpt[2].x, srcpt[2].y + 1)
+                    };
+                    cv::Point2f pts_dst[] = {
+                        cv::Point2f(dstpt[0].x - rcdest.left,
+                                    dstpt[0].y - rcdest.top),
+                        cv::Point2f(dstpt[1].x - rcdest.left,
+                                    dstpt[1].y - rcdest.top),
+                        cv::Point2f(dstpt[3].x - rcdest.left,
+                                    dstpt[3].y - rcdest.top),
+                        cv::Point2f(dstpt[2].x - rcdest.left,
+                                    dstpt[2].y - rcdest.top)
+                    };
 
-                cv::Mat perspective_matrix =
-                    cv::getPerspectiveTransform(pts_src, pts_dst);
-                cv::warpPerspective(src_img, dst_img, perspective_matrix,
-                                    dst_size, cvFlags[StretchType]);
+                    cv::Mat perspective_matrix =
+                        cv::getPerspectiveTransform(pts_src, pts_dst);
+                    cv::warpPerspective(src_img, dst_img, perspective_matrix,
+                                        dst_size, cvFlags[StretchType]);
 
-                iTVPTexture2D *tmp = new tTVPSoftwareTexture2D_static(
-                    dst_img.ptr(0), dst_img.step1(0), dst_size.width,
-                    dst_size.height, TVPTextureFormat::RGBA);
-                tTVPRect rc(0, 0, dst_size.width, dst_size.height);
+                    tTVPRect rc(0, 0, dst_size.width, dst_size.height);
 
-                ((tTVPRenderMethod_Software *)method)
-                    ->DoRender(target, rcclip, target, rcclip, tmp, rc, nullptr,
-                               rc);
-                tmp->Release();
+                    ((tTVPRenderMethod_Software *)method)
+                        ->DoRender(target, rcdest, target, rcdest, tmp, rc,
+                                   nullptr, rc);
+                }
 #endif
             }
 

@@ -45,17 +45,17 @@ static FT_Face open(FT_Library library, const char *path) {
 static void checkMeasuredScratch(FT_Library library, const char *path) {
     FT_Face face = open(library, path);
     tFreeTypeFace driver(face);
-    driver.SetHeight(44);
+    driver.SetHeight(24);
     FreeTypeFontRasterizer raster(driver);
     currentRasterizer = &raster;
-    tTVPNativeBaseBitmap bitmap(raster, 44);
+    tTVPNativeBaseBitmap bitmap(raster, 24);
     tTJSNI_Font standalone;
-    standalone.Font.Height = -44;
+    standalone.Font.Height = -24;
     tTJSNI_Font attached;
     attached.Layer = &bitmap;
-    attached.Font.Height = -44;
-    unsigned clipped = 0;
+    attached.Font.Height = -24;
     unsigned measurementFailures = 0;
+    unsigned centeringFailures = 0;
     // Public font clients use CJK, punctuation and Latin, independently of any game.
     for(tjs_char ch : std::u16string(u"中文全学，。！？Agpy \u3000")) {
         const char16_t text[] = {ch, 0};
@@ -65,40 +65,40 @@ static void checkMeasuredScratch(FT_Library library, const char *path) {
         const int baseline = driver.GetAscent();
         const auto originalAdvance = original->Metrics.CellIncX;
         bitmap.CachedText.Clear();
-        int width = 0, cellHeight = 0;
-        raster.GetTextExtent(ch, width, cellHeight);
+        int width = 0, extentHeight = 0;
+        raster.GetTextExtent(ch, width, extentHeight);
         const int bitmapHeight = bitmap.GetTextHeight(text);
         const int attachedHeight = attached.GetTextHeight(text);
         const int standaloneHeight = standalone.GetTextHeight(text);
-        // Independent FreeType size metrics are the caller's measured cell,
-        // not a vertical writing advance or the requested EM scalar.
-        const int expectedCell = std::max(44, static_cast<int>(
-            (face->size->metrics.ascender - face->size->metrics.descender) / 64));
-        measurementFailures += cellHeight != expectedCell || bitmapHeight != expectedCell ||
-            attachedHeight != bitmapHeight || standaloneHeight != bitmapHeight;
+        // Canonical KiriKiri / Kirikiroid2 contract: Font.getTextHeight returns
+        // abs(Font.Height), matching all four native reference binaries.
+        measurementFailures += bitmapHeight != 24 ||
+            attachedHeight != 24 || standaloneHeight != 24;
         require(width == originalAdvance && bitmap.GetTextWidth(text) == width,
                 "height measurement changed the actual glyph advance");
-        for(int edge : {0, 3}) {
-            auto image = std::unique_ptr<tTVPCharacterData>(driver.GetGlyphFromCharcode(ch));
-            if(edge) {
-                image->BlurLevel = 4096;
-                image->Blur(4096, edge);
-            }
-            tTVPNativeBaseBitmap scratch(raster, 44);
-            // A conventional gradient scratch adds horizontal EM padding and
-            // measures height, then draws at its outline/offset padding.
-            scratch.width = width + 44 + edge;
-            scratch.height = bitmapHeight + edge;
-            const auto lost = excluded(scratch, *image, edge, edge);
+        if(ch >= 0x4e00 && ch <= 0x9fff) {
+            // Standard KAG3 NameLayer valign=0 centering inside a 32px frame:
+            // y = (frameHeight - font.getTextHeight(text)) / 2
+            constexpr int frameHeight = 32;
+            const int drawY = (frameHeight - bitmapHeight) / 2;
+            tTVPNativeBaseBitmap frame(raster, 24);
+            frame.width = width + 8;
+            frame.height = frameHeight;
+            const auto lost = excluded(frame, *original, 4, drawY);
+            const int inkTop = drawY + original->OriginY;
+            const int inkBottom = inkTop + static_cast<int>(original->BlackBoxY);
+            const int topMargin = inkTop;
+            const int bottomMargin = frameHeight - inkBottom;
             std::cout << "static char=" << std::hex << unsigned(ch) << std::dec
-                      << " requested=44 baseline=" << baseline << " extent=" << width << '/'
-                      << cellHeight << " height=" << bitmapHeight << '/' << standaloneHeight
-                      << " edge=" << edge << " scratch=" << scratch.width << 'x' << scratch.height
+                      << " requested=24 baseline=" << baseline
+                      << " height=" << bitmapHeight << '/' << standaloneHeight
+                      << " drawY=" << drawY << " inkY=" << inkTop << '/' << inkBottom
+                      << " margins=" << topMargin << '/' << bottomMargin
                       << " excludedNonzero=" << lost << std::endl;
-            clipped += lost != 0;
+            centeringFailures += (lost != 0) || (topMargin < 2) || (bottomMargin < 2);
         }
-        require(bitmap.Font.Height == -44 && standalone.Font.Height == -44 &&
-                    face->size->metrics.y_ppem == 44 && driver.GetAscent() == baseline,
+        require(bitmap.Font.Height == -24 && standalone.Font.Height == -24 &&
+                    face->size->metrics.y_ppem == 24 && driver.GetAscent() == baseline,
                 "measurement rescaled nominal font size or changed the shared baseline");
         auto after = std::unique_ptr<tTVPCharacterData>(driver.GetGlyphFromCharcode(ch));
         require(after && pixels(*after) == originalPixels &&
@@ -106,16 +106,15 @@ static void checkMeasuredScratch(FT_Library library, const char *path) {
                 "measurement changed rasterized glyph pixels or advance");
     }
     bitmap.CachedText.Clear();
-    const int oneCell = bitmap.GetTextHeight(u"中");
-    require(bitmap.GetTextHeight(u"中文Ag") == oneCell &&
-                standalone.GetTextHeight(u"中文Ag") == oneCell,
-            "multi-character measurement added cell heights instead of taking their maximum");
-    standalone.Font.Height = 44;
-    require(standalone.GetTextHeight(u"中文Ag") == oneCell && standalone.Font.Height == 44,
-            "positive nominal font height changed the measured cell or caller's font state");
+    require(bitmap.GetTextHeight(u"中文Ag") == 24 &&
+                standalone.GetTextHeight(u"中文Ag") == 24,
+            "multi-character measurement did not preserve nominal font height");
+    standalone.Font.Height = 24;
+    require(standalone.GetTextHeight(u"中文Ag") == 24 && standalone.Font.Height == 24,
+            "positive nominal font height changed the measured height or caller's font state");
     FT_Done_Face(face);
-    require(!clipped, "measured scratch clipped real glyph/outline alpha");
-    require(!measurementFailures, "public font measurement returned nominal EM/vertical advance instead of cell height");
+    require(!centeringFailures, "vertically centered CJK glyph touched or clipped the frame edge");
+    require(!measurementFailures, "public font measurement departed from nominal abs(Font.Height)");
 }
 
 static void checkExistingBody(FT_Library library, const char *path) {
@@ -147,12 +146,10 @@ static void checkStoredFontFallback(FT_Library library, const char *path) {
     bitmap.PrerenderedFont = &mapped;
     require(bitmap.GetTextHeight(u"中") == 44 && bitmap.GetTextWidth(u"中") == 44,
             "stored font item lost its nominal measurement");
-    const int cellHeight = static_cast<int>((face->size->metrics.ascender -
-                                             face->size->metrics.descender) / 64);
-    require(bitmap.GetTextHeight(u"文") == cellHeight,
-            "missing stored item did not propagate its actual FreeType cell height");
-    require(bitmap.GetTextHeight(u"中文") == cellHeight && bitmap.GetTextWidth(u"中文") == 88,
-            "mixed stored/native measurement failed to keep maximum height and advances");
+    require(bitmap.GetTextHeight(u"文") == 44,
+            "missing stored item departed from nominal font height");
+    require(bitmap.GetTextHeight(u"中文") == 44 && bitmap.GetTextWidth(u"中文") == 88,
+            "mixed stored/native measurement failed to keep nominal height and advances");
     FT_Done_Face(face);
     std::cout << "stored item nominal height and real FreeType fallback passed\n";
 }

@@ -1,6 +1,7 @@
 #include "tjsCommHead.h"
 #include "HostResourceOverlay.h"
 #include "StorageIntf.h"
+#include "SysInitIntf.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -35,6 +36,11 @@ std::string resourceKey(ttstr name) {
 std::string basename(const std::string &name) {
     return name.substr(name.find_last_of('/') + 1);
 }
+ttstr overlayStorageName(const std::string &path) {
+    if(!path.empty() && path[0] == '/')
+        return TVPNormalizeStorageName(ttstr(TJS_W("file://.")) + ttstr(path));
+    return TVPNormalizeStorageName(ttstr(path));
+}
 struct ReleaseArchive {
     void operator()(tTVPArchive *archive) const { if(archive) archive->Release(); }
 };
@@ -58,7 +64,7 @@ struct ResourceOverlay {
         for(const auto &[relative, path] : files) {
             const auto key = resourceKey(ttstr(relative));
             if(key.size() < 4 || key.substr(key.size() - 4) != ".xp3") continue;
-            const ttstr normalized = TVPNormalizeStorageName(ttstr(path));
+            const ttstr normalized = overlayStorageName(path);
             std::unique_ptr<tTVPArchive, ReleaseArchive> archive(TVPOpenArchive(normalized, true));
             if(!archive) throw std::runtime_error("Resource overlay archive unavailable");
             for(tjs_uint i = 0; i < archive->GetCount(); ++i) {
@@ -71,7 +77,7 @@ struct ResourceOverlay {
         for(const auto &[relative, path] : files) {
             const auto key = resourceKey(ttstr(relative));
             if(key.size() >= 4 && key.substr(key.size() - 4) == ".xp3") continue;
-            entries[key] = TVPNormalizeStorageName(ttstr(path)).AsStdString();
+            entries[key] = overlayStorageName(path).AsStdString();
         }
         std::map<std::string, std::string> names;
         for(const auto &[key, path] : entries) {
@@ -88,7 +94,7 @@ struct ResourceOverlay {
 
 ttstr TVPWebFindResourceOverlay(const ttstr &name) {
     static ResourceOverlay overlay;
-    if(overlay.building) return {};
+    if(overlay.building || TVPProjectDir.IsEmpty()) return {};
     if(!overlay.built) {
         overlay.building = true;
         try { overlay.build(); }
@@ -97,14 +103,24 @@ ttstr TVPWebFindResourceOverlay(const ttstr &name) {
     }
     if(overlay.exact.empty()) return {};
     auto relative = TVPNormalizeStorageName(name).AsStdString();
+    if(!TVPDataPath.IsEmpty()) {
+        const auto dataPath = TVPDataPath.AsStdString();
+        if(relative.compare(0, dataPath.size(), dataPath) == 0) return {};
+    }
     const auto delimiter = relative.find('>');
     if(delimiter != std::string::npos) relative.erase(0, delimiter + 1);
-    else {
+    else if(relative.compare(0, 6, "arc://") == 0) {
+        const auto slash = relative.find('/', 6);
+        if(slash == std::string::npos) return {};
+        relative.erase(0, slash + 1);
+    } else {
         const auto root = TVPGetAppPath().AsStdString();
-        if(relative.compare(0, root.size(), root) != 0) return {};
+        if(root.empty() || relative.compare(0, root.size(), root) != 0) return {};
         relative.erase(0, root.size());
     }
+    if(relative.empty() || relative.back() == '/') return {};
     const auto key = resourceKey(ttstr(relative));
+    if(key.empty() || key.back() == '/') return {};
     auto exact = overlay.exact.find(key);
     if(exact != overlay.exact.end()) return ttstr(exact->second);
     auto unique = overlay.unique_names.find(basename(key));

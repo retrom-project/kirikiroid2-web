@@ -5,6 +5,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "DebugIntf.h"
 #include "tjsArray.h"
@@ -336,6 +337,208 @@ void ReadVariant(VariantArchive &archive, tTJSVariant &result) {
     }
 }
 
+class BinaryStreamForWrite {
+    std::ostream &Output;
+    bool BigEndian;
+    DefaultTypeByteChecker *Checker;
+
+public:
+    BinaryStreamForWrite(std::ostream &output, bool bigendian,
+                         DefaultTypeByteChecker *checker) :
+        Output(output), BigEndian(bigendian), Checker(checker) {}
+
+    DefaultTypeByteChecker *GetChecker() const { return Checker; }
+
+    void WriteRaw(const void *data, tjs_uint count) {
+        if(!count)
+            return;
+        Output.write(static_cast<const char *>(data), count);
+        if(Output.fail())
+            throw std::runtime_error("write error");
+    }
+
+    void WriteByte(tjs_uint8 value) { WriteRaw(&value, sizeof(value)); }
+
+    void WriteUInt32(tjs_uint32 value) {
+        if(BigEndian)
+            value = Reverse32(value);
+        WriteRaw(&value, sizeof(value));
+    }
+
+    void WriteInt32(tjs_int32 value) {
+        WriteUInt32(static_cast<tjs_uint32>(value));
+    }
+
+    void WriteInt64(tjs_int64 value) {
+        auto bits = static_cast<tjs_uint64>(value);
+        if(BigEndian)
+            bits = Reverse64(bits);
+        WriteRaw(&bits, sizeof(bits));
+    }
+
+    void WriteReal(tjs_real value) {
+        tjs_uint64 bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        if(BigEndian)
+            bits = Reverse64(bits);
+        WriteRaw(&bits, sizeof(bits));
+    }
+};
+
+void WriteType(BinaryStreamForWrite &archive, tjs_uint8 type) {
+    archive.WriteByte(type);
+    DefaultTypeByteChecker *checker = archive.GetChecker();
+    archive.WriteByte(checker ? checker->GetTypeCheck(type) : 0);
+}
+
+void WriteString(BinaryStreamForWrite &archive, const ttstr &value) {
+    const tjs_int32 length = value.length();
+    archive.WriteInt32(length);
+    if(length > 0)
+        archive.WriteRaw(value.c_str(), static_cast<tjs_uint>(length) * 2u);
+}
+
+void WriteVariantString(BinaryStreamForWrite &archive,
+                        const tTJSVariantString *value) {
+    if(!value) {
+        archive.WriteInt32(0);
+        return;
+    }
+    const tjs_int32 length = value->GetLength();
+    archive.WriteInt32(length);
+    if(length > 0) {
+        const tjs_char *chars = static_cast<const tjs_char *>(*value);
+        archive.WriteRaw(chars, static_cast<tjs_uint>(length) * 2u);
+    }
+}
+
+void WriteOctet(BinaryStreamForWrite &archive, const tTJSVariantOctet *value) {
+    if(!value) {
+        archive.WriteUInt32(0);
+        return;
+    }
+    const tjs_uint32 length = value->GetLength();
+    archive.WriteUInt32(length);
+    if(length)
+        archive.WriteRaw(value->GetData(), length);
+}
+
+class KeyCollector final : public tTJSDispatch {
+    std::vector<ttstr> &Keys;
+
+public:
+    explicit KeyCollector(std::vector<ttstr> &keys) : Keys(keys) {}
+
+    tjs_error FuncCall(tjs_uint32, const tjs_char *, tjs_uint32 *,
+                       tTJSVariant *result, tjs_int numparams,
+                       tTJSVariant **param, iTJSDispatch2 *) override {
+        if(numparams > 1) {
+            const tTVInteger flags = param[1]->AsInteger();
+            if(!(flags & TJS_HIDDENMEMBER))
+                Keys.emplace_back(*param[0]);
+        }
+        if(result)
+            *result = true;
+        return TJS_S_OK;
+    }
+};
+
+void WriteVariant(BinaryStreamForWrite &archive, const tTJSVariant &value);
+
+void WriteArray(BinaryStreamForWrite &archive,
+                const tTJSVariantClosure &closure) {
+    static ttstr countName(TJS_W("count"));
+    tTJSVariant countValue;
+    tjs_int32 count = 0;
+    if(TJS_SUCCEEDED(closure.PropGet(TJS_MEMBERMUSTEXIST, countName.c_str(),
+                                     countName.GetHint(), &countValue,
+                                     nullptr))) {
+        count = static_cast<tjs_int32>(countValue.AsInteger());
+    }
+    if(count < 0)
+        count = 0;
+    archive.WriteInt32(count);
+    tTJSVariant element;
+    for(tjs_int32 index = 0; index < count; ++index) {
+        element.Clear();
+        if(TJS_FAILED(closure.PropGetByNum(TJS_IGNOREPROP, index, &element,
+                                           nullptr))) {
+            LogObject(TJS_W("ArrayPropGet Failed:"), closure);
+        }
+        WriteVariant(archive, element);
+    }
+}
+
+void WriteDictionary(BinaryStreamForWrite &archive,
+                     const tTJSVariantClosure &closure) {
+    std::vector<ttstr> keys;
+    auto *collector = new KeyCollector(keys);
+    tTJSVariantClosure enumClosure(collector);
+    const tjs_error err = closure.EnumMembers(
+        TJS_IGNOREPROP | TJS_ENUM_NO_VALUE, &enumClosure, nullptr);
+    collector->Release();
+    if(TJS_FAILED(err)) {
+        LogObject(TJS_W("EnumMembers failed"), closure);
+        archive.WriteInt32(0);
+        return;
+    }
+    std::sort(keys.begin(), keys.end());
+    archive.WriteInt32(static_cast<tjs_int32>(keys.size()));
+    tTJSVariant member;
+    for(ttstr &key : keys) {
+        member.Clear();
+        if(TJS_FAILED(closure.PropGet(TJS_IGNOREPROP, key.c_str(),
+                                      key.GetHint(), &member, nullptr))) {
+            LogObject(TJS_W("DictionaryPropGet Failed:") + key, closure);
+        }
+        WriteString(archive, key);
+        WriteVariant(archive, member);
+    }
+}
+
+void WriteVariant(BinaryStreamForWrite &archive, const tTJSVariant &value) {
+    switch(value.Type()) {
+        case tvtVoid:
+            WriteType(archive, 0);
+            return;
+        case tvtObject: {
+            const tTJSVariantClosure closure = value.AsObjectClosureNoAddRef();
+            if(!closure.Object) {
+                WriteType(archive, 1);
+                return;
+            }
+            if(closure.IsInstanceOf(0, nullptr, nullptr, TJS_W("Array"),
+                                    nullptr) == TJS_S_TRUE) {
+                WriteType(archive, 0x81);
+                WriteArray(archive, closure);
+                return;
+            }
+            WriteType(archive, 0xc1);
+            WriteDictionary(archive, closure);
+            return;
+        }
+        case tvtString:
+            WriteType(archive, 2);
+            WriteVariantString(archive, value.AsStringNoAddRef());
+            return;
+        case tvtOctet:
+            WriteType(archive, 3);
+            WriteOctet(archive, value.AsOctetNoAddRef());
+            return;
+        case tvtInteger:
+            WriteType(archive, 4);
+            archive.WriteInt64(value.AsInteger());
+            return;
+        case tvtReal:
+            WriteType(archive, 5);
+            archive.WriteReal(value.AsReal());
+            return;
+        default:
+            WriteType(archive, 0);
+            return;
+    }
+}
+
 } // namespace
 
 bool ReadVariantArchive(std::istream &input, TJS::tTJSVariant &result,
@@ -349,6 +552,17 @@ bool ReadVariantArchive(std::istream &input, TJS::tTJSVariant &result,
     if(bigendian)
         expected = Reverse32(expected);
     return checker.GetStatus() >= 0 && actual == expected;
+}
+
+void WriteVariantArchive(std::ostream &output, const TJS::tTJSVariant &value,
+                         tjs_uint32 seed, bool bigendian) {
+    DefaultTypeByteChecker checker(seed);
+    BinaryStreamForWrite archive(output, bigendian, &checker);
+    WriteVariant(archive, value);
+    checker.AdvanceThree();
+    const tjs_uint32 trailing = checker.GetStateValue();
+    // Keep the trailing check wire order identical to ReadVariantArchive.
+    archive.WriteRaw(&trailing, sizeof(trailing));
 }
 
 } // namespace DataPack

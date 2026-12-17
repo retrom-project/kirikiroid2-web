@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 class tTVPWebHxv4Namespace {
@@ -28,10 +29,20 @@ private:
         ttstr PhysicalName;
     };
 
+    struct tKeyHash {
+        size_t operator()(const tKey &key) const noexcept {
+            // Bytes 0..7 are SipHash(directory) and bytes 8..39 are Blake2s(file),
+            // so combining the first two 64-bit words gives an unbiased O(1) hash.
+            const tjs_uint64 h0 = Read64(key.data());
+            const tjs_uint64 h1 = Read64(key.data() + 8);
+            return static_cast<size_t>(h0 ^ (h1 * 0x9e3779b97f4a7c15ULL));
+        }
+    };
+
     bool Loaded = false;
     ttstr MediaName;
     std::vector<tBinding> Entries;
-    std::map<tKey, ttstr> Lookup;
+    std::unordered_map<tKey, ttstr, tKeyHash> Lookup;
 
     [[noreturn]] static void Invalid() {
         throw std::runtime_error("Invalid RHx4 hash namespace");
@@ -242,6 +253,7 @@ public:
         for(const auto &item : items) {
             if(!names.insert(item.Name).second) Invalid();
         }
+        Lookup.reserve(Entries.size());
         for(auto &binding : Entries) {
             if(binding.FileIndex >= items.size()) Invalid();
             binding.PhysicalName = items[binding.FileIndex].Name;
@@ -265,16 +277,19 @@ public:
         return Blake2s(Utf16Bytes(name + MediaName));
     }
 
-    bool Resolve(const ttstr &directory, const ttstr &basename, ttstr &physical) const {
+    bool ResolveHashed(const tPathHash &path, const tFileHash &file,
+                       ttstr &physical) const {
         tKey key{};
-        const auto path = PathHash(directory);
-        const auto file = FileHash(basename);
         std::copy(path.begin(), path.end(), key.begin());
         std::copy(file.begin(), file.end(), key.begin() + 8);
         const auto found = Lookup.find(key);
         if(found == Lookup.end()) return false;
         physical = found->second;
         return true;
+    }
+
+    bool Resolve(const ttstr &directory, const ttstr &basename, ttstr &physical) const {
+        return ResolveHashed(PathHash(directory), FileHash(basename), physical);
     }
 
     std::map<tFileHash, ttstr> List(const ttstr &directory) const {

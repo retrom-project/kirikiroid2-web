@@ -962,12 +962,19 @@ class tTVPWebHashStorageMedia final : public iTVPStorageMedia {
             return static_cast<tTVPXP3Archive *>(Archive.GetObjectNoAddRef());
         }
     };
-    struct tAlias { size_t Domain; ttstr Directory; };
+    struct tAlias {
+        size_t Domain;
+        ttstr Directory;
+        tTVPWebHxv4Namespace::tPathHash DirectoryHash;
+    };
 
     tjs_uint RefCount = 1;
     std::vector<tMounted> Domains;
     std::map<ttstr, size_t> DomainByArchive;
     std::vector<tAlias> Aliases;
+    mutable tTJSCriticalSection ResolveCacheCS;
+    tTJSHashTable<ttstr, ttstr> ResolveCache;
+    static constexpr size_t ResolveCacheMaxEntries = 16384;
 
     static constexpr size_t NoDomain = size_t(-1);
 
@@ -1020,6 +1027,10 @@ class tTVPWebHashStorageMedia final : public iTVPStorageMedia {
             const auto index = Domains.size();
             Domains.emplace_back(archive);
             DomainByArchive.emplace(name, index);
+            {
+                tTJSCriticalSectionHolder cs(ResolveCacheCS);
+                ResolveCache.Clear();
+            }
             archive->Release();
             return index;
         } catch(...) {
@@ -1045,14 +1056,23 @@ class tTVPWebHashStorageMedia final : public iTVPStorageMedia {
         return ttstr(full.c_str() + base.GetLen());
     }
 
-    ttstr Placed(size_t domain, const ttstr &directory, const ttstr &basename) const {
+    ttstr PlacedHashed(size_t domain,
+                       const tTVPWebHxv4Namespace::tPathHash &dirHash,
+                       const tTVPWebHxv4Namespace::tFileHash &fileHash) const {
         auto *archive = Domains[domain].Get();
         ttstr physical;
-        if(!archive->HashNamespace.Resolve(directory, basename, physical)) return {};
+        if(!archive->HashNamespace.ResolveHashed(dirHash, fileHash, physical))
+            return {};
         return archive->ArchiveName + ttstr(TVPArchiveDelimiter) + physical;
     }
 
     ttstr Resolve(const ttstr &name) {
+        {
+            tTJSCriticalSectionHolder cs(ResolveCacheCS);
+            if(const ttstr *cached = ResolveCache.FindAndTouch(name)) {
+                return *cached;
+            }
+        }
         ttstr domain, path;
         if(!Split(name, domain, path) || path.IsEmpty() || path.GetLastChar() == TJS_W('/'))
             return {};
@@ -1060,15 +1080,30 @@ class tTVPWebHashStorageMedia final : public iTVPStorageMedia {
         if(index == NoDomain) return {};
         const auto directory = TVPExtractStoragePath(path);
         const auto basename = TVPExtractStorageName(path);
+        // All mounted domains share Domains[0]'s MediaName, so FileHash(basename)
+        // is invariant across aliases and domains.
+        const auto fileHash = Domains[index].Get()->HashNamespace.FileHash(basename);
+        ttstr result;
         // assignFiles maps the specified source directory to the root only.
         // Later pairs override initial-root entries; other directories persist.
         if(domain == TJS_W(".") && directory.IsEmpty()) {
             for(auto i = Aliases.rbegin(); i != Aliases.rend(); ++i) {
-                const auto found = Placed(i->Domain, i->Directory, basename);
-                if(!found.IsEmpty()) return found;
+                result = PlacedHashed(i->Domain, i->DirectoryHash, fileHash);
+                if(!result.IsEmpty()) break;
             }
         }
-        return Placed(index, directory, basename);
+        if(result.IsEmpty()) {
+            const auto dirHash = Domains[index].Get()->HashNamespace.PathHash(directory);
+            result = PlacedHashed(index, dirHash, fileHash);
+        }
+        {
+            tTJSCriticalSectionHolder cs(ResolveCacheCS);
+            if(ResolveCache.GetCount() >= ResolveCacheMaxEntries) {
+                ResolveCache.ChopLast(ResolveCacheMaxEntries / 4);
+            }
+            ResolveCache.Add(name, result);
+        }
+        return result;
     }
 
 public:
@@ -1102,14 +1137,21 @@ public:
         directory = SourceDirectory(directory);
         const auto directoryHash = Domains[domain].Get()->HashNamespace.PathHash(directory);
         auto same = [&](const tAlias &alias) {
-            return alias.Domain == domain &&
-                Domains[domain].Get()->HashNamespace.PathHash(alias.Directory) == directoryHash;
+            return alias.Domain == domain && alias.DirectoryHash == directoryHash;
         };
         if(adding) {
-            if(std::none_of(Aliases.begin(), Aliases.end(), same))
-                Aliases.push_back({domain, directory});
+            if(std::none_of(Aliases.begin(), Aliases.end(), same)) {
+                Aliases.push_back({domain, directory, directoryHash});
+                tTJSCriticalSectionHolder cs(ResolveCacheCS);
+                ResolveCache.Clear();
+            }
         } else {
+            const auto before = Aliases.size();
             Aliases.erase(std::remove_if(Aliases.begin(), Aliases.end(), same), Aliases.end());
+            if(Aliases.size() != before) {
+                tTJSCriticalSectionHolder cs(ResolveCacheCS);
+                ResolveCache.Clear();
+            }
         }
         return true;
     }

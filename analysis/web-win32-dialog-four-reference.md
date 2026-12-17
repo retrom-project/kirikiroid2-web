@@ -185,3 +185,38 @@ Selecting that native slot and confirming loads its Chinese story text; mouse
 and Enter advance to subsequent lines. The source save payload remains intact.
 This validates the used modeless text/control path; arbitrary modal/resource/
 common-control and native GDI support remains outside this browser extension.
+
+## Web MessageBox constants and `WIN32Dialog.messageBox` contract (2026-12-17)
+
+All four authoritative mobile references were re-opened and freshly decompiled
+in this session via native IDA MCP (`sub_60F79C` @ `0x60f79c` Android arm64,
+`sub_5269C8` @ `0x5269c8` Android armv7, `sub_1002A222C` @ `0x1002a222c` iOS
+arm64, `sub_2A7078` @ `0x2a7078` iOS armv7). UTF-16LE byte searches for
+`MB_YESNO` and `IDYES` returned zero matches in all four mobile binaries; none
+of the mobile builds expose Win32 `MB_*` or `ID*` constants beyond the minimal
+three-argument `messageBox` wrapper. Non-Web builds retain that exact
+four-reference initializer unchanged.
+
+Fresh supplemental decompilation of the supplied Windows `win32dialog.dll`
+(305664 bytes, SHA-256 `147238a710cf25910fdcb718861547e7df69984b3cd1a8a5ce1c130a4fc1d3ef`)
+verifies:
+
+- Class registration in `sub_1000B120` (`0x1000d2f9`–`0x1000d4b0`) registers
+  the WinUser.h `MB_*` button/icon/default/modality flags plus plugin-specific
+  `MB_OWNER_CENTER = 0x40000000`, and binds `messageBox` via `sub_10019CF0` to
+  `sub_10008AF0(iTJSDispatch2 *win, const wchar_t *lpText, const wchar_t *lpCaption, unsigned int uType)`.
+- `sub_10008AF0` strips `MB_OWNER_CENTER` (`uType & 0xBFFFFFFF`), calls
+  `MessageBoxW(hwnd, lpText, lpCaption, uType & 0xBFFFFFFF)`, and returns the
+  standard Win32 `ID*` result code (`IDOK=1`, `IDCANCEL=2`, `IDABORT=3`,
+  `IDRETRY=4`, `IDIGNORE=5`, `IDYES=6`, `IDNO=7`, `IDTRYAGAIN=10`,
+  `IDCONTINUE=11`).
+
+The Emscripten-only extension in `win32dialog_web_constants.inc` and
+`win32dialog.cpp` exposes these Win32 `MB_*` and `ID*` constants on
+`WIN32Dialog` and maps Web `WIN32Dialog.messageBox(win, text, caption, type)`
+through the existing interactive `System.inform` / Web confirm dialog bridge,
+returning the matching Win32 `ID*` code instead of a boolean. Because the Web
+confirm bridge currently presents at most two interactive buttons, three-button
+modes (`MB_YESNOCANCEL`, `MB_ABORTRETRYIGNORE`, `MB_CANCELTRYCONTINUE`) map to
+their primary affirmative/cancel choices on Web rather than silently returning
+`0`.
