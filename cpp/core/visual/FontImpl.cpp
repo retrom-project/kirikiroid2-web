@@ -232,22 +232,25 @@ void TVPInitFontNames() {
             // 从 APK 内置资源加载后 TVPInternalEnumFonts 枚举。Web port 同样从
             // index.data 内置资源读 DroidSansFallback.ttf，与二进制字面对齐。
             // (原版步骤 9-11 的 /system/fonts 兜底无浏览器对应物，属平台边界，从略)
-            auto data = cocos2d::FileUtils::getInstance()->getDataFromFile(
-                "DroidSansFallback.ttf");
-            if(data.isNull()) {
+            static cocos2d::Data sInternalFallbackFontData;
+            if(sInternalFallbackFontData.isNull()) {
+                sInternalFallbackFontData =
+                    cocos2d::FileUtils::getInstance()->getDataFromFile(
+                        "DroidSansFallback.ttf");
+            }
+            if(sInternalFallbackFontData.isNull()) {
                 spdlog::critical("can't found internal font file!");
                 exit(-1);
             }
             if(TVPInternalEnumFonts(
-                   data.getBytes(), data.getSize(), "DroidSansFallback.ttf",
-                   [](TVPFontNamePathInfo *info) -> tTJSBinaryStream * {
-                       auto data =
-                           cocos2d::FileUtils::getInstance()->getDataFromFile(
-                               info->Path.AsStdString());
-                       auto *ret = new tTVPMemoryStream();
-                       ret->WriteBuffer(data.getBytes(), data.getSize());
-                       ret->SetPosition(0);
-                       return ret;
+                   sInternalFallbackFontData.getBytes(),
+                   sInternalFallbackFontData.getSize(),
+                   "DroidSansFallback.ttf",
+                   [](TVPFontNamePathInfo *) -> tTJSBinaryStream * {
+                       return new tTVPMemoryStream(
+                           sInternalFallbackFontData.getBytes(),
+                           static_cast<tjs_uint>(
+                               sInternalFallbackFontData.getSize()));
                    }))
                 break;
         }
