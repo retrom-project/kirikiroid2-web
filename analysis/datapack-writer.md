@@ -65,3 +65,16 @@ Every address in this section belongs only to the analyzed Windows `PackinOne.dl
    - JPG writes prefix before existing `0xFFEB` or `0xFFD9`, wraps payload in
      `0x4000`-byte `0xFFEB` chunks escaping `0xFF` as `0xFF 0x00`, appends
      optional `0xFFFE` comment and `0xFFD9`.
+
+## `Scripts.makeDataPackDigest` and `Scripts.makeDataPackThumb`
+
+Verified from the same `PackinOne.dll` (`sub_1000ee30` registration table):
+
+- `Scripts.makeDataPackDigest(data, seed=0, extra=void, mode=0)` (`sub_100110d0` -> `sub_10013a70`, `sub_1000ed60`, `sub_1001bb30`):
+  - Serializes `data` and `extra` using the `BinaryStreamForWrite` little-endian `VariantArchive` encoder (`seed = 0`, `bigendian = false`).
+  - `mode == 0`: `XXH32Hasher` initialized with `seed`, returning the unsigned 32-bit digest as `tTVInteger` (`sub_100176e0`).
+  - `mode == 1`: `Blake2sHasher` initialized with `0x01010408` (`digest_length = 8`, `key_length = 4`, `fanout = 1`, `depth = 1`) and 4-byte LE `seed` padded to a 64-byte key block (`sub_1000c030`), returning the 64-bit LE digest (`sub_100176c0`).
+  - Any other mode returns `-1`.
+- `Scripts.makeDataPackThumb(layer, formatOrOctet, quality=0, components=3)` (`sub_10011220` -> `sub_10014ba0`, `sub_10018260`, `sub_1000f900`, `sub_1000f850`, `sub_1001c2c0`, `sub_10010010`):
+  - Encode mode (`formatOrOctet` is `void` or string): reads `hasImage`, `imageWidth`, `imageHeight`, `mainImageBufferPitch`, `mainImageBuffer`, `type` from `layer`, normalizes format (`void`/empty -> `"png"`, strips leading `.`, lowercases, maps `"jpg"` -> `"jpeg"`), encodes via the engine's PNG/JPEG encoders into an in-memory octet.
+  - Decode mode (`formatOrOctet` is `octet`): decodes PNG/JPEG/BMP bytes into `layer` via `setImageSize`, `mainImageBufferForWrite`, `mainImageBufferPitch`, and `update`.
