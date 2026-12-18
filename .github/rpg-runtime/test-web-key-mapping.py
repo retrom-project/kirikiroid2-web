@@ -111,11 +111,39 @@ def verify_mouse_active_window_guards() -> None:
         raise SystemExit("MISSING_MODAL_PRESENTATION_HOST_RESOLVER")
 
 
+def verify_web_navigation_and_wheel(keys: list[str]) -> None:
+    required = {
+        "KEY_ENTER", "KEY_KP_ENTER", "KEY_DELETE", "KEY_PG_UP", "KEY_PG_DOWN",
+        "KEY_HOME", "KEY_END", "KEY_INSERT", "KEY_ESCAPE", "KEY_SPACE",
+        "KEY_LEFT_ARROW", "KEY_RIGHT_ARROW", "KEY_UP_ARROW", "KEY_DOWN_ARROW",
+        *(f"KEY_F{i}" for i in range(1, 13)),
+    }
+    missing = sorted(required - set(keys))
+    if missing:
+        raise SystemExit(f"MISSING_WEB_SDL_KEYS:{','.join(missing)}")
+    glview_text = GLVIEW.read_text(encoding="utf-8")
+    if "SDL_MOUSEWHEEL" not in glview_text or "MOUSE_SCROLL" not in glview_text:
+        raise SystemExit("MISSING_WEB_MOUSE_WHEEL_DISPATCH")
+
+
+def verify_web_sfnt_font_registration() -> None:
+    font_impl = (ROOT / "cpp/core/visual/FontImpl.cpp").read_text(encoding="utf-8")
+    for marker in (
+        "TT_MS_LANGID_ENGLISH_UNITED_STATES",
+        "TT_NAME_ID_FULL_NAME",
+        "for(auto it = TVPFontNames.GetFirst(); !it.IsNull(); ++it)",
+    ):
+        if marker not in font_impl:
+            raise SystemExit(f"MISSING_WEB_SFNT_FONT_CONTRACT:{marker}")
+
+
 def main() -> int:
     keys = extract_emitted_cocos_keys()
+    verify_web_navigation_and_wheel(keys)
     verify_key_mapping_compiled(keys)
     verify_mouse_active_window_guards()
-    print(f"Web key mapping ({len(keys)} keys) and active-window pointer guards passed")
+    verify_web_sfnt_font_registration()
+    print(f"Web key mapping ({len(keys)} keys), wheel dispatch, pointer guards, and SFNT font registration passed")
     return 0
 
 

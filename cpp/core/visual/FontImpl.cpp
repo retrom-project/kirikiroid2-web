@@ -31,10 +31,16 @@ tTJSHashTable<ttstr, TVPFontNamePathInfo, tTVPttstrHash> TVPFontNames;
 static ttstr TVPDefaultFontName;
 const ttstr &TVPGetDefaultFontName() { return TVPDefaultFontName; }
 void TVPGetAllFontList(std::vector<ttstr> &list) {
+#ifdef __EMSCRIPTEN__
+    for(auto it = TVPFontNames.GetFirst(); !it.IsNull(); ++it) {
+        list.push_back(it.GetKey());
+    }
+#else
     auto itend = TVPFontNames.GetLast();
     for(auto it = TVPFontNames.GetFirst(); it != itend; ++it) {
         list.push_back(it.GetKey());
     }
+#endif
 }
 
 static FT_Library TVPFontLibrary;
@@ -87,13 +93,28 @@ static int TVPInternalEnumFonts(
                 if(FT_Get_Sfnt_Name(fontface, j, &name)) {
                     continue;
                 }
+#ifdef __EMSCRIPTEN__
+                // Windows GDI exposes weight-qualified faces (e.g. "Noto Sans
+                // CJK SC Bold") via Microsoft platform Name ID 1/4 in English
+                // US (0x0409), while FreeType's family_name uses Name ID 16
+                // ("Noto Sans CJK SC"). Register both so System.addFont /
+                // Font.addFont resolves multi-weight bundled fonts accurately.
+                if(name.name_id != TT_NAME_ID_FONT_FAMILY &&
+                   name.name_id != TT_NAME_ID_FULL_NAME) {
+                    continue;
+                }
+#else
                 if(name.name_id != TT_NAME_ID_FONT_FAMILY) {
                     continue;
                 }
+#endif
                 if(name.platform_id != TT_PLATFORM_MICROSOFT) {
                     continue;
                 }
                 switch(name.language_id) { // for CJK names
+#ifdef __EMSCRIPTEN__
+                    case TT_MS_LANGID_ENGLISH_UNITED_STATES:
+#endif
                     case TT_MS_LANGID_JAPANESE_JAPAN:
                     case TT_MS_LANGID_CHINESE_GENERAL:
                     case TT_MS_LANGID_CHINESE_TAIWAN:
@@ -121,7 +142,11 @@ static int TVPInternalEnumFonts(
                 }
                 TVPFontNamePathInfo info;
                 info.Path = FontPath;
+#ifdef __EMSCRIPTEN__
+                info.Index = i;
+#else
                 info.Index = j;
+#endif
                 info.Getter = getter;
                 TVPFontNames.Add(fontname, info);
                 addCount = 1;
