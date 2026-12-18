@@ -565,6 +565,12 @@ public:
     }
 
     void onMouseDownEvent(Event *_e) {
+#ifdef __EMSCRIPTEN__
+        // Keep pointer dispatch bound to the active window so visible host
+        // windows behind a modal dialog never receive fall-through clicks.
+        if(_currentWindowLayer != this)
+            return;
+#endif
         EventMouse *e = static_cast<EventMouse *>(_e);
         Vec2 pt = mouseEventWorldPoint(e);
         switch(e->getMouseButton()) {
@@ -589,6 +595,16 @@ public:
     }
 
     void onMouseUpEvent(Event *_e) {
+#ifdef __EMSCRIPTEN__
+        if(_currentWindowLayer != this) {
+            MouseEventOwnsCurrentPress = false;
+            return;
+        }
+        // Ignore a stray mouse-up whose press belonged to a previous window
+        // (e.g. a click that opened this modal inside onMouseDown).
+        if(!MouseEventOwnsCurrentPress)
+            return;
+#endif
         EventMouse *e = static_cast<EventMouse *>(_e);
         Vec2 pt = mouseEventWorldPoint(e);
         switch(e->getMouseButton()) {
@@ -621,6 +637,10 @@ public:
     }
 
     void onMouseScroll(Event *_e) {
+#ifdef __EMSCRIPTEN__
+        if(_currentWindowLayer != this)
+            return;
+#endif
         EventMouse *e = static_cast<EventMouse *>(_e);
         if(!_windowMgrOverlay) {
             Vec2 nsp =
@@ -933,6 +953,10 @@ public:
                         _currentWindowLayer->getViewSize();
                     _currentWindowLayer->setPosition(Vec2(size.width, 0));
                 }
+                _currentWindowLayer->MouseEventOwnsCurrentPress = false;
+                _currentWindowLayer->_touches.clear();
+                _currentWindowLayer->_touchMoved = false;
+                _currentWindowLayer->_dragging = false;
 #else
                 const cocos2d::Size &size = _currentWindowLayer->getViewSize();
                 _currentWindowLayer->setPosition(Vec2(size.width, 0));
@@ -956,13 +980,37 @@ public:
 #endif
     }
 
+#ifdef __EMSCRIPTEN__
+    TVPWindowLayer *resolveModalPresentationHost() const {
+        TVPWindowLayer *host = _modalHostWindow;
+        int depth = 0;
+        while(host && host->in_mode_ && host->_modalHostWindow &&
+              host->_modalHostWindow->isVisible() && depth < 16) {
+            host = host->_modalHostWindow;
+            ++depth;
+        }
+        return host;
+    }
+#endif
+
     void ShowWindowAsModal() override {
 #ifdef __EMSCRIPTEN__
-        _modalHostWindow =
-            (_currentWindowLayer && _currentWindowLayer != this &&
-             _currentWindowLayer->isVisible())
-                ? _currentWindowLayer
-                : nullptr;
+        TVPWindowLayer *modalHost = nullptr;
+        if(_currentWindowLayer && _currentWindowLayer != this &&
+           _currentWindowLayer->isVisible()) {
+            modalHost = _currentWindowLayer;
+        } else {
+            for(TVPWindowLayer *w = _lastWindowLayer; w; w = w->_prevWindow) {
+                if(w != this && w->isVisible()) {
+                    modalHost = w;
+                    break;
+                }
+            }
+        }
+        _modalHostWindow = modalHost;
+        if(_modalHostWindow) {
+            _modalHostWindow->setPosition(Vec2::ZERO);
+        }
 #endif
         in_mode_ = true;
         setVisible(true);
@@ -1125,12 +1173,14 @@ public:
         float scale;
         Vec2 offset;
 #ifdef __EMSCRIPTEN__
-        if(in_mode_ && _modalHostWindow && _modalHostWindow->isVisible()) {
+        TVPWindowLayer *presentationHost =
+            in_mode_ ? resolveModalPresentationHost() : nullptr;
+        if(presentationHost && presentationHost->isVisible()) {
             const cocos2d::Size hostSize =
-                _modalHostWindow->WebFullScreen.enabled()
-                    ? cocos2d::Size(_modalHostWindow->LayerWidth,
-                                    _modalHostWindow->LayerHeight)
-                    : _modalHostWindow->getContentSize();
+                presentationHost->WebFullScreen.enabled()
+                    ? cocos2d::Size(presentationHost->LayerWidth,
+                                    presentationHost->LayerHeight)
+                    : presentationHost->getContentSize();
             const auto layout = KirikiriWeb::fitModalOverHost(
                 {static_cast<int>(size.width), static_cast<int>(size.height)},
                 {static_cast<int>(hostSize.width),

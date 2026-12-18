@@ -141,6 +141,11 @@ int TVPConvertKeyCodeToVKCode(cocos2d::EventKeyboard::KeyCode keyCode) {
         case cocos2d::EventKeyboard::KeyCode::KEY_KP_DIVIDE:
             return VK_DIVIDE;
         case cocos2d::EventKeyboard::KeyCode::KEY_KP_ENTER:
+#ifdef __EMSCRIPTEN__
+        // Web GLViewImpl maps SDLK_RETURN to KEY_ENTER (native targets emit
+        // KEY_RETURN). Keep Enter mapped to VK_RETURN across the Web boundary.
+        case cocos2d::EventKeyboard::KeyCode::KEY_ENTER:
+#endif
             return VK_RETURN;
         case cocos2d::EventKeyboard::KeyCode::KEY_KP_HOME:
             return VK_HOME;
@@ -234,7 +239,9 @@ int TVPConvertKeyCodeToVKCode(cocos2d::EventKeyboard::KeyCode keyCode) {
         case cocos2d::EventKeyboard::KeyCode::KEY_DPAD_UP:
         case cocos2d::EventKeyboard::KeyCode::KEY_DPAD_DOWN:
         case cocos2d::EventKeyboard::KeyCode::KEY_DPAD_CENTER:
+#ifndef __EMSCRIPTEN__
         case cocos2d::EventKeyboard::KeyCode::KEY_ENTER:
+#endif
         default:
             return 0;
     }

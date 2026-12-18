@@ -860,6 +860,7 @@
         }
         var gameFileReady = false;
         var userFileDepAdded = false;
+        var userFileDepReady = false;
         var hasFileSystemAPI = typeof window.showDirectoryPicker === 'function';
 
         // --- Web 平台边界：同一 origin 只允许一个活跃引擎实例 ---
@@ -996,8 +997,8 @@
         let webdavContext = null;
 
         function isSaveStoragePath(path) {
-            return path.startsWith('/savedata/') || path.startsWith('/save/') ||
-                path.indexOf('/savedata/') >= 0 || path.indexOf('/save/') >= 0;
+            var lower = String(path || '').toLowerCase();
+            return /(?:^|\/)save[^/]*\//.test(lower);
         }
 
         function queueWebDavSaveWrite(path, data) {
@@ -1066,9 +1067,16 @@
         };
 
         VLFS.onUnlink = function(path) {
-            if (isSaveStoragePath(path) && webdavContext &&
+            if (typeof FS !== 'undefined') {
+                try { FS.unlink(path); } catch (e) {}
+            }
+            var isSavePath = isSaveStoragePath(path);
+            if (isSavePath && webdavContext &&
                 webdavContext.writeEnabled) {
                 queueWebDavSaveDelete(path);
+            }
+            if (!Module._hostDirHandle && Module._saveSpaceId && isSavePath) {
+                idbDeleteFile(path);
             }
         };
 
@@ -1156,7 +1164,7 @@
                 });
                 Module.addRunDependency('user-file');
                 userFileDepAdded = true;
-                if (gameFileReady) {
+                if (userFileDepReady) {
                     Module.removeRunDependency('user-file');
                 }
                 // UI 资源注册完成前引擎不得启动（cocos init 需要字体/UI）
@@ -1391,9 +1399,18 @@
         function idbSaveFile(path, data) {
             if (!currentIdb) return;
             try {
+                var copy = data instanceof Uint8Array ? data.slice() : new Uint8Array(data);
                 var tx = currentIdb.transaction('files', 'readwrite');
-                tx.objectStore('files').put(new Uint8Array(data), path);
+                tx.objectStore('files').put(copy, path);
             } catch (e) { console.warn('[IDB] save failed:', path, e); }
+        }
+
+        function idbDeleteFile(path) {
+            if (!currentIdb) return;
+            try {
+                var tx = currentIdb.transaction('files', 'readwrite');
+                tx.objectStore('files').delete(path);
+            } catch (e) { console.warn('[IDB] delete failed:', path, e); }
         }
 
         function idbLoadAll() {
@@ -1752,6 +1769,7 @@
             progressFill.style.width = '100%';
 
             function releaseDep() {
+                userFileDepReady = true;
                 if (userFileDepAdded) Module.removeRunDependency('user-file');
             }
 
@@ -2141,23 +2159,61 @@
             }
         }
 
-        async function autoSelectSpace() {
-            if (hasFileSystemAPI) return;
-            var lastSpace = localStorage.getItem('krkr2-last-space');
-            if (lastSpace) {
-                Module._saveSpaceId = lastSpace;
-                await idbOpen(lastSpace);
+        function deriveUrlSaveSpaceId(resourceUrl, entryFile) {
+            var key = archiveResourceKey(resourceUrl);
+            if (entryFile) key += '#' + String(entryFile).trim().toLowerCase();
+            var hash = 0x811c9dc5;
+            for (var i = 0; i < key.length; i++) {
+                hash ^= key.charCodeAt(i);
+                hash = Math.imul(hash, 0x01000193);
+            }
+            var hex = (hash >>> 0).toString(16).padStart(8, '0');
+            var seg = 'game';
+            try {
+                var parsed = new URL(key);
+                var last = parsed.pathname.split('/').filter(Boolean).pop() || 'game';
+                seg = last.replace(/[^A-Za-z0-9._-]+/g, '_')
+                    .replace(/^_+|_+$/g, '')
+                    .slice(0, 32) || 'game';
+            } catch (e) {}
+            return 'url-' + seg + '-' + hex;
+        }
+
+        // URL-param routes (?game=/?xp3=/?webdavUrl=) never acquire a host
+        // directory handle via File System Access API, so they always persist
+        // saves to IndexedDB regardless of hasFileSystemAPI.
+        async function autoSelectSpace(resourceUrl, entryFile) {
+            var explicitSpace = (urlParams.get('space') || '').trim();
+            var lastSpace = '';
+            try {
+                lastSpace = (localStorage.getItem('krkr2-last-space') || '').trim();
+            } catch (e) {}
+            var spaceId = explicitSpace || lastSpace ||
+                deriveUrlSaveSpaceId(resourceUrl, entryFile);
+            try {
+                await idbOpen(spaceId);
+                Module._saveSpaceId = spaceId;
+                idbRegisterSpace(spaceId);
+                console.log('[IDB] Selected URL save space: ' + spaceId);
+            } catch (e) {
+                Module._saveSpaceId = null;
+                console.warn('[IDB] Failed to open save space "' + spaceId +
+                             '"; saves will not persist across sessions:', e);
             }
         }
 
         if (webdavUrl) {
-            autoSelectSpace().then(function() {
+            autoSelectSpace(webdavUrl, entryXp3).then(function() {
                 fetchWebDavGame(webdavUrl, entryXp3);
             });
         } else if (gameZipUrl) {
-            autoSelectSpace().then(function() { fetchAndExtractZip(gameZipUrl, entryXp3); });
+            autoSelectSpace(gameZipUrl, entryXp3).then(function() {
+                fetchAndExtractZip(gameZipUrl, entryXp3);
+            });
         } else if (xp3Url) {
-            autoSelectSpace().then(function() { fetchXp3FromUrl(xp3Url); });
+            autoSelectSpace(xp3Url, '').then(function() {
+                fetchXp3FromUrl(xp3Url);
+            });
         }
 
         // --- File System Access API: directory picker + save sync ---

@@ -63,10 +63,12 @@ RecalcPaintBox(this):
 2. `RecalcPaintBox` 将 `200x84` 对话框等比放大至铺满整个 `1280x720` 画布（约 6.4 倍），超出 4:3 pillarbox 边界并严重模糊。
 
 Web 端在 `#ifdef __EMSCRIPTEN__` 下做纯呈示层扩展（不改变脚本逻辑坐标、主层矩形或非模态窗口契约）：
-- `ShowWindowAsModal` 启动时若存在不同的可见当前窗口，将其记录为 `_modalHostWindow`（在 `~TVPWindowLayer` 中同步清理任何悬空引用）。
-- `BringToFront` 对处于模态的窗口保持 `_modalHostWindow` 在 `Vec2::ZERO` 可见（仍调用 `OnReleaseCapture()`），并将模态窗口 `localZOrder` 置于宿主之上；随后重新调用 `RecalcPaintBox()`。
-- `RecalcPaintBox` 在 `in_mode_` 且 `_modalHostWindow` 可见时，调用 `KirikiriWeb::fitModalOverHost(view, hostLogicalSize, contSize)`：
+- `ShowWindowAsModal` 启动时若存在不同的可见当前窗口（或 `SetVisible(true)` 先行触发时，栈中最后一个可见非自身窗口），将其记录为 `_modalHostWindow`（在 `~TVPWindowLayer` 中同步清理任何悬空引用）并确保其位于 `Vec2::ZERO`。
+- `BringToFront` 对处于模态的窗口保持 `_modalHostWindow` 在 `Vec2::ZERO` 可见（仍调用 `OnReleaseCapture()`，并在 Web 侧同步清理切出窗口的 `MouseEventOwnsCurrentPress` 与残留 `_touches` 状态），并将模态窗口 `localZOrder` 置于宿主之上；随后重新调用 `RecalcPaintBox()`。
+- `RecalcPaintBox` 在 `in_mode_` 时通过 `resolveModalPresentationHost()` 沿 `_modalHostWindow` 链向上解析根非模态可见宿主窗口（避免嵌套模态以子模态尺寸作为宿主导致全宽拉伸），再调用 `KirikiriWeb::fitModalOverHost(view, hostLogicalSize, contSize)`：
   - 按宿主窗口在视口中的等比缩放因子呈示模态窗口（若模态窗口尺寸超过视口可用范围，则同步缩小至适配视口）；
   - 将模态窗口居中对齐在宿主窗口呈示矩形内（超出宿主时居中于视口）；
   - 同一套 `setZoomScale` + `setContentOffset` 同时驱动渲染与 `PrimaryLayerArea->convertToNodeSpace` 指针命中映射。
+- Web 端 `onMouseDownEvent` / `onMouseUpEvent` / `onMouseScroll` 与 `onMouseMoveEvent` 对齐，仅在 `_currentWindowLayer == this` 时消费指针事件，防止点击模态框时事件穿透到背后仍可见的宿主窗口（如在 `onMouseDown` 中打开模态框的存档槽列表）；同时 `onMouseUpEvent` 仅在当前窗口持有 `MouseEventOwnsCurrentPress` 时派发，避免打开模态框的那次抬起事件在模态窗口上伪造 `onClick(0, 0)`。
+- Web 端 `CCGLViewImpl-emscripten.cpp` 将 `SDLK_RETURN` 映射为 `EventKeyboard::KeyCode::KEY_ENTER`（原生移动端映射为 `KEY_RETURN`），因此在 `CCKeyCodeConv.cpp` 的 `#ifdef __EMSCRIPTEN__` 边界下将 `KEY_ENTER` 映射为 `VK_RETURN`，保证键盘焦点确认（如方向键选中按钮后按回车）在模态框及普通界面一致生效。
 - 模态退出（`ShowWindowAsModal` 结束、`SetVisible(false)` 或析构）时清除 `_modalHostWindow` 并将焦点交还宿主窗口。
