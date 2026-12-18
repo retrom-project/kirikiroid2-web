@@ -171,4 +171,20 @@ assert.equal(createHash('sha256').update(listing).digest('hex'),vlfs.contractSha
  assert.equal(zipTryHits, 1);
  vlfs.close(zfd);
 }
+// Static shell.html <-> vlfs.js API contract check: every VLFS.<method>(...)
+// call in platforms/web/shell.html must exist on VLFS, and no removed legacy
+// transport method may be referenced.
+{
+ const shellHtml = await fs.readFile(new URL('../../platforms/web/shell.html', import.meta.url), 'utf8');
+ const calledMethods = new Set();
+ for (const match of shellHtml.matchAll(/\bVLFS\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+  calledMethods.add(match[1]);
+ }
+ assert.ok(calledMethods.has('registerContent'), 'shell.html must use VLFS.registerContent for ?xp3= Range loading');
+ assert.ok(calledMethods.has('registerZipContent'), 'shell.html must use VLFS.registerZipContent for ?game= lazy Range loading');
+ for (const name of calledMethods) {
+  assert.equal(typeof vlfs[name], 'function', `shell.html calls missing VLFS.${name}()`);
+ }
+ assert.doesNotMatch(shellHtml, /\bVLFS\.(registerRemote|registerZipRemote|registerWebDav|writeWebDavFile|deleteWebDavFile)\b/);
+}
 console.log('test-vlfs: PASS');

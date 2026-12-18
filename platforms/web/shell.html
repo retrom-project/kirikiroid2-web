@@ -1003,33 +1003,13 @@
         function queueWebDavSaveWrite(path, data) {
             var context = webdavContext;
             if (!context || !context.writeEnabled) return;
-            var copy = data.slice();
-            webdavWriteChain = webdavWriteChain.then(function() {
-                return VLFS.writeWebDavFile(
-                    context.rootUrl, context.requestHeaders, path, copy,
-                    context.knownDirs);
-            }).then(function() {
-                console.log('[webdav] save uploaded: ' + path);
-            }).catch(function(err) {
-                // 吞掉本次错误以保持队列可继续处理后续存档写入；本地 overlay
-                // 与可选 IDB 副本仍然保留。
-                console.warn('[webdav] save upload FAILED: ' + path +
-                             ' - ' + err.message);
-            });
+            console.warn('[webdav] save upload unavailable: WebDAV transport was removed from VLFS (' + path + ')');
         }
 
         function queueWebDavSaveDelete(path) {
             var context = webdavContext;
             if (!context || !context.writeEnabled) return;
-            webdavWriteChain = webdavWriteChain.then(function() {
-                return VLFS.deleteWebDavFile(
-                    context.rootUrl, context.requestHeaders, path);
-            }).then(function() {
-                console.log('[webdav] save deleted: ' + path);
-            }).catch(function(err) {
-                console.warn('[webdav] save delete FAILED: ' + path +
-                             ' - ' + err.message);
-            });
+            console.warn('[webdav] save delete unavailable: WebDAV transport was removed from VLFS (' + path + ')');
         }
 
         // --- VirtualLazyFS 初始化（创建独立 OPFS 会话、保留完整 ZIP 缓存）---
@@ -1855,6 +1835,87 @@
             };
         }
 
+        function createHttpRangeContentReader(url, sizeBytes, options) {
+            var opts = options || {};
+            var etag = strongArchiveETag(opts.etag);
+            var resourceKey = archiveResourceKey(url);
+            var id = 'http-range:' + resourceKey + (etag ? '@' + etag : '');
+            function buildHeaders(start, end) {
+                var headers = { 'Range': 'bytes=' + start + '-' + end };
+                if (etag) headers['If-Match'] = etag;
+                return headers;
+            }
+            async function fetchRangeResponse(offset, length, signal) {
+                if (!Number.isSafeInteger(offset) || offset < 0 || offset > sizeBytes ||
+                    !Number.isSafeInteger(length) || length < 0) {
+                    throw new Error('CONTENT_IO_RANGE_INVALID');
+                }
+                var want = Math.min(length, sizeBytes - offset);
+                if (want === 0) return { want: 0, resp: null };
+                var end = offset + want - 1;
+                var resp = await fetch(url, {
+                    headers: buildHeaders(offset, end),
+                    cache: 'no-store',
+                    signal: signal
+                });
+                if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && want === sizeBytes)) {
+                    throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
+                }
+                return { want: want, resp: resp };
+            }
+            return {
+                abi: 'content-io-v1',
+                id: id,
+                sizeBytes: sizeBytes,
+                tryReadInto: function() { return null; },
+                readInto: async function(offset, target, signal) {
+                    if (!target || target.length === 0) return 0;
+                    var res = await fetchRangeResponse(offset, target.length, signal);
+                    if (res.want === 0 || !res.resp) return 0;
+                    var buf = new Uint8Array(await res.resp.arrayBuffer());
+                    if (buf.length < res.want) {
+                        throw new Error('CONTENT_IO_LENGTH_MISMATCH');
+                    }
+                    target.set(buf.subarray(0, res.want));
+                    return res.want;
+                },
+                stream: async function*(offset, length, signal) {
+                    var res = await fetchRangeResponse(offset, length, signal);
+                    if (res.want === 0 || !res.resp) return;
+                    var remaining = res.want;
+                    if (res.resp.body && typeof res.resp.body.getReader === 'function') {
+                        var reader = res.resp.body.getReader();
+                        try {
+                            while (remaining > 0) {
+                                var next = await reader.read();
+                                if (next.done) break;
+                                var chunk = next.value;
+                                if (!chunk || chunk.length === 0) continue;
+                                if (chunk.length > remaining) {
+                                    yield chunk.subarray(0, remaining);
+                                    remaining = 0;
+                                } else {
+                                    yield chunk;
+                                    remaining -= chunk.length;
+                                }
+                            }
+                        } finally {
+                            try { reader.releaseLock(); } catch (e) {}
+                        }
+                    } else {
+                        var buf = new Uint8Array(await res.resp.arrayBuffer());
+                        if (buf.length >= remaining) {
+                            yield buf.subarray(0, remaining);
+                            remaining = 0;
+                        }
+                    }
+                    if (remaining !== 0) {
+                        throw new Error('CONTENT_IO_LENGTH_MISMATCH');
+                    }
+                }
+            };
+        }
+
         // ?xp3=：优先 HTTP Range 懒加载；服务器不支持时整包 Blob（仍 off-heap）
         async function fetchXp3FromUrl(url) {
             loadingOverlay.classList.remove('hidden');
@@ -1862,17 +1923,24 @@
             progressFill.style.width = '0%';
             try {
                 await vlfsReady;
-                var ranges = false, size = -1;
+                var ranges = false, size = -1, xp3ETag = '';
                 try {
-                    var head = await fetch(url, { method: 'HEAD' });
+                    var head = await fetch(url, { method: 'HEAD', cache: 'no-store' });
                     if (head.ok) {
                         ranges = (head.headers.get('Accept-Ranges') || '').toLowerCase() === 'bytes';
                         size = parseInt(head.headers.get('Content-Length') || '-1', 10);
+                        xp3ETag = strongArchiveETag(head.headers.get('ETag'));
                     }
                 } catch (e) {}
 
                 if (ranges && size > 0) {
-                    VLFS.registerRemote('/data.xp3', url, size, true);
+                    var xp3Reader = createHttpRangeContentReader(url, size, {
+                        etag: xp3ETag || undefined
+                    });
+                    VLFS.registerContent('/data.xp3', {
+                        fileId: xp3Reader.id,
+                        sizeBytes: xp3Reader.sizeBytes
+                    }, xp3Reader);
                     console.log('[vlfs] remote xp3 (Range): ' + url + ', ' + size + ' bytes');
                 } else {
                     statusElement.textContent = 'Downloading game data...';
@@ -1902,61 +1970,11 @@
         // 预下载全部文件；lazy 只注册 URL/尺寸，首次读取时再请求文件内容。
         async function fetchWebDavGame(rootUrl, entryFile) {
             loadingOverlay.classList.remove('hidden');
-            statusElement.textContent = 'Scanning WebDAV directory...';
+            statusElement.textContent = 'WebDAV loading is unavailable in standalone shell (content-io-v1 only).';
             progressFill.style.width = '0%';
-            try {
-                await vlfsReady;
-                var eagerFiles = loadMode === 'eager';
-                var reg = await VLFS.registerWebDav(
-                    rootUrl, webdavRequestHeaders, {
-                        eagerFiles: eagerFiles,
-                        onProgress: function(phase, done, total, path) {
-                            if (phase === 'scan') {
-                                progressFill.style.width =
-                                    Math.min(25, 5 + done) + '%';
-                                statusElement.textContent =
-                                    'Scanning WebDAV (' + done + ' directories) ' +
-                                    (path || '/');
-                            } else if (phase === 'download') {
-                                var pct = total ? Math.round(done / total * 75) : 0;
-                                progressFill.style.width = (25 + pct) + '%';
-                                statusElement.textContent =
-                                    'Downloading WebDAV files (' + done + '/' +
-                                    total + ') ' + String(path || '').substring(1);
-                            }
-                        }
-                    });
-
-                webdavContext = {
-                    rootUrl: reg.rootUrl,
-                    requestHeaders: reg.requestHeaders,
-                    knownDirs: reg.knownDirs,
-                    writeEnabled: webdavWrite
-                };
-                console.log('[webdav] registered: ' + reg.paths.length +
-                            ' files, ' + reg.xp3Paths.length + ' xp3, loadMode=' +
-                            loadMode + ', write=' + webdavWrite);
-                progressFill.style.width = '100%';
-                statusElement.textContent = 'Starting game...';
-
-                if (entryFile) {
-                    var entryLower = entryFile.toLowerCase();
-                    var matched = reg.xp3Paths.find(function(path) {
-                        return path.substring(path.lastIndexOf('/') + 1)
-                            .toLowerCase() === entryLower;
-                    });
-                    if (matched) Module._startupXp3Path = matched;
-                    startGame();
-                } else {
-                    checkAndStartGame(reg.xp3Paths, '');
-                }
-            } catch (err) {
-                statusElement.textContent = 'WebDAV failed: ' + err.message;
-                progressFill.style.width = '0%';
-                console.error('fetchWebDavGame error:', err);
-                showFilePicker();
-                loadingOverlay.classList.add('hidden');
-            }
+            console.error('fetchWebDavGame error: WebDAV transport was removed from VLFS');
+            showFilePicker();
+            loadingOverlay.classList.add('hidden');
         }
 
         // ?game=：eager 用条件 GET 校验完整 OPFS 副本；304 直接恢复，
@@ -2056,9 +2074,16 @@
                         statusElement.textContent = 'Reading archive index...';
                         progressFill.style.width = '5%';
                         try {
-                            reg = await VLFS.registerZipRemote(url, size, {
-                                eagerDeflate: false,
+                            var zipReader = createHttpRangeContentReader(url, size, {
                                 etag: archiveETag || undefined
+                            });
+                            var rawObjectKey = 'http-zip:' + resourceKey +
+                                (archiveETag ? '@' + archiveETag : '@' + size);
+                            reg = await VLFS.registerZipContent({
+                                fileId: zipReader.id,
+                                sizeBytes: zipReader.sizeBytes
+                            }, zipReader, rawObjectKey, {
+                                eagerDeflate: false
                             });
                             console.log('[vlfs] remote zip index mounted: ' + url +
                                         ', ' + size + ' bytes, loadMode=lazy');
