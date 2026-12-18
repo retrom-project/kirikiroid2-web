@@ -21,6 +21,7 @@ python3 .github/rpg-runtime/test-font-discovery.py
 python3 .github/rpg-runtime/test-font-baseline.py
 python3 .github/rpg-runtime/test-font-cell-height.py
 python3 .github/rpg-runtime/test-window-presentation.py
+python3 .github/rpg-runtime/test-image-header-sniff.py
 python3 .github/rpg-runtime/test-render-flip.py
 python3 .github/rpg-runtime/test-software-quad-clip.py
 python3 .github/rpg-runtime/test-layered-window.py

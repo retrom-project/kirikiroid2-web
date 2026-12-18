@@ -13,6 +13,7 @@
 
 #include <stdlib.h>
 #include "GraphicsLoaderIntf.h"
+#include "ImageHeaderSniff.h"
 #include "LayerBitmapIntf.h"
 #include "LayerIntf.h"
 #include "StorageIntf.h"
@@ -69,8 +70,7 @@ static void TVPLoadGraphicRouter(void *formatdata, void *callbackdata,
         if(!memcmp(header, "TLG", 3)) {
             return CALL_LOAD_FUNC(TVPLoadTLG);
         }
-        if(!memcmp(header, "\xFF\xD8\xFF", 3) && header[3] >= 0xE0 &&
-           header[3] <= 0xEF) {
+        if(KirikiriVisual::isJpegHeader(header, sizeof(header))) {
             return CALL_LOAD_FUNC(TVPLoadJPEG);
         }
         if(!memcmp(header, "BPG", 3)) {
@@ -106,8 +106,7 @@ static void TVPLoadHeaderRouter(void *formatdata, tTJSBinaryStream *src,
         if(!memcmp(header, "TLG", 3)) {
             return CALL_LOAD_FUNC(TVPLoadHeaderTLG);
         }
-        if(!memcmp(header, "\xFF\xD8\xFF", 3) && header[3] >= 0xE0 &&
-           header[3] <= 0xEF) {
+        if(KirikiriVisual::isJpegHeader(header, sizeof(header))) {
             return CALL_LOAD_FUNC(TVPLoadHeaderJPG);
         }
         if(!memcmp(header, "BPG", 3)) {

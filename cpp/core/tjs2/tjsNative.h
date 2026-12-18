@@ -165,6 +165,8 @@ namespace TJS {
 
         ~tTJSNativeClassProperty() override;
 
+        bool HasSetter() const { return Set != nullptr; }
+
         tjs_error IsInstanceOf(tjs_uint32 flag, const tjs_char *membername,
                                tjs_uint32 *hint, const tjs_char *classname,
                                iTJSDispatch2 *objthis) override;

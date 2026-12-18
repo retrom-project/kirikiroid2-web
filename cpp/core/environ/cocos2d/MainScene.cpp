@@ -408,6 +408,9 @@ class TVPWindowLayer : public cocos2d::extension::ScrollView,
     int LayerWidth = 0, LayerHeight = 0;
     // iTVPTexture2D *DrawTexture = nullptr;
     TVPWindowLayer *_prevWindow, *_nextWindow;
+#ifdef __EMSCRIPTEN__
+    TVPWindowLayer *_modalHostWindow = nullptr;
+#endif
 
     friend class TVPWindowManagerOverlay;
 
@@ -454,6 +457,13 @@ public:
             _nextWindow->_prevWindow = _prevWindow;
         if(_prevWindow)
             _prevWindow->_nextWindow = _nextWindow;
+#ifdef __EMSCRIPTEN__
+        for(TVPWindowLayer *w = _lastWindowLayer; w; w = w->_prevWindow) {
+            if(w->_modalHostWindow == this) {
+                w->_modalHostWindow = nullptr;
+            }
+        }
+#endif
 
         if(_currentWindowLayer == this) {
             TVPWindowLayer *anotherWin = _lastWindowLayer;
@@ -917,8 +927,16 @@ public:
     void BringToFront() override {
         if(_currentWindowLayer != this) {
             if(_currentWindowLayer) {
+#ifdef __EMSCRIPTEN__
+                if(!(in_mode_ && _modalHostWindow == _currentWindowLayer)) {
+                    const cocos2d::Size &size =
+                        _currentWindowLayer->getViewSize();
+                    _currentWindowLayer->setPosition(Vec2(size.width, 0));
+                }
+#else
                 const cocos2d::Size &size = _currentWindowLayer->getViewSize();
                 _currentWindowLayer->setPosition(Vec2(size.width, 0));
+#endif
                 _currentWindowLayer->TJSNativeInstance->OnReleaseCapture();
             }
             _currentWindowLayer = this;
@@ -927,15 +945,33 @@ public:
         // Native window switching parks the previous Cocos window off-screen.
         // Web activation must also restore the selected window in the canvas,
         // including a retained modal's return to an already-current window.
+        // Modal dialogs keep their visible host window behind them in Z-order.
         // This changes presentation only, not script window or layer geometry.
         setPosition(Vec2::ZERO);
+        if(in_mode_ && _modalHostWindow && _modalHostWindow->isVisible()) {
+            if(getLocalZOrder() <= _modalHostWindow->getLocalZOrder()) {
+                setLocalZOrder(_modalHostWindow->getLocalZOrder() + 1);
+            }
+        }
 #endif
     }
 
     void ShowWindowAsModal() override {
+#ifdef __EMSCRIPTEN__
+        _modalHostWindow =
+            (_currentWindowLayer && _currentWindowLayer != this &&
+             _currentWindowLayer->isVisible())
+                ? _currentWindowLayer
+                : nullptr;
+#endif
         in_mode_ = true;
         setVisible(true);
         BringToFront();
+#ifdef __EMSCRIPTEN__
+        if(_modalHostWindow) {
+            RecalcPaintBox();
+        }
+#endif
         if(_consoleWin) {
             _consoleWin->removeFromParent();
             _consoleWin = nullptr;
@@ -959,6 +995,15 @@ public:
             }
         }
         in_mode_ = false;
+#ifdef __EMSCRIPTEN__
+        TVPWindowLayer *host = _modalHostWindow;
+        _modalHostWindow = nullptr;
+        if(host && host->isVisible() && _currentWindowLayer == this &&
+           !isVisible()) {
+            _currentWindowLayer = host;
+            host->setPosition(Vec2::ZERO);
+        }
+#endif
     }
 
     bool GetVisible() override { return isVisible(); }
@@ -970,8 +1015,22 @@ public:
             BringToFront();
         } else {
             if(_currentWindowLayer == this) {
+#ifdef __EMSCRIPTEN__
+                TVPWindowLayer *fallback =
+                    (_modalHostWindow && _modalHostWindow->isVisible())
+                        ? _modalHostWindow
+                        : (_prevWindow ? _prevWindow : _nextWindow);
+                _currentWindowLayer = fallback;
+                if(_currentWindowLayer) {
+                    _currentWindowLayer->setPosition(Vec2::ZERO);
+                }
+#else
                 _currentWindowLayer = _prevWindow ? _prevWindow : _nextWindow;
+#endif
             }
+#ifdef __EMSCRIPTEN__
+            _modalHostWindow = nullptr;
+#endif
         }
     }
 
@@ -1065,6 +1124,24 @@ public:
         float R = contSize.width / contSize.height;
         float scale;
         Vec2 offset;
+#ifdef __EMSCRIPTEN__
+        if(in_mode_ && _modalHostWindow && _modalHostWindow->isVisible()) {
+            const cocos2d::Size hostSize =
+                _modalHostWindow->WebFullScreen.enabled()
+                    ? cocos2d::Size(_modalHostWindow->LayerWidth,
+                                    _modalHostWindow->LayerHeight)
+                    : _modalHostWindow->getContentSize();
+            const auto layout = KirikiriWeb::fitModalOverHost(
+                {static_cast<int>(size.width), static_cast<int>(size.height)},
+                {static_cast<int>(hostSize.width),
+                 static_cast<int>(hostSize.height)},
+                {static_cast<int>(contSize.width),
+                 static_cast<int>(contSize.height)});
+            scale = layout.scale;
+            offset.x = layout.offsetX;
+            offset.y = layout.offsetY;
+        } else
+#endif
         if(R > r) {
             scale = size.width / contSize.width;
             offset.x = 0;
