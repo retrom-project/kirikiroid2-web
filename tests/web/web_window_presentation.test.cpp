@@ -46,4 +46,40 @@ int main() {
     assert(fit.numer == 1 && fit.denom == 2);
     near(fit.x, 0); near(fit.y, 30);
     assert(!fitFullScreen({0, 600}, {1920, 1080}).valid());
+
+    // Modal confirmation dialogs stay at the host window's logical scale and
+    // stay centered within the host window's pillarboxed presentation rect.
+    const auto nvlHost = fitWindowToViewport({1280, 720}, {800, 600});
+    assert(nvlHost.valid);
+    near(nvlHost.scale, 1.2);
+    near(nvlHost.offsetX, 160.0);
+    near(nvlHost.offsetY, 0.0);
+
+    const auto nvlModal = fitModalOverHost({1280, 720}, {800, 600}, {200, 84});
+    assert(nvlModal.valid);
+    near(nvlModal.scale, 1.2);
+    near(nvlModal.offsetX, 520.0);
+    near(nvlModal.offsetY, 309.6);
+    assert(nvlModal.offsetX >= nvlHost.offsetX);
+    assert(nvlModal.offsetX + 200 * nvlModal.scale <= nvlHost.offsetX + 800 * nvlHost.scale);
+
+    // Smaller 4:3 host (640x480) with a 280x110 YesNoDialogWindow in 1280x720.
+    const auto kagModal = fitModalOverHost({1280, 720}, {640, 480}, {280, 110});
+    assert(kagModal.valid);
+    near(kagModal.scale, 1.5);
+    near(kagModal.offsetX, 430.0);
+    near(kagModal.offsetY, 277.5);
+    assert(kagModal.offsetX >= 160.0);
+    assert(kagModal.offsetX + 280 * kagModal.scale <= 1120.0);
+
+    // Oversized modal clamps scale to viewport instead of overflowing.
+    const auto bigModal = fitModalOverHost({1280, 720}, {640, 480}, {1280, 720});
+    assert(bigModal.valid);
+    near(bigModal.scale, 1.0);
+    near(bigModal.offsetX, 0.0);
+    near(bigModal.offsetY, 0.0);
+
+    // Invalid inputs return invalid layout.
+    assert(!fitModalOverHost({1280, 720}, {800, 600}, {0, 84}).valid);
+    assert(!fitWindowToViewport({0, 720}, {800, 600}).valid);
 }
