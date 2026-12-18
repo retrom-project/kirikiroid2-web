@@ -232,10 +232,19 @@ static EventKeyboard::KeyCode sdlKeyToCocos(SDL_Keycode key)
 {
     static const std::unordered_map<SDL_Keycode, EventKeyboard::KeyCode> keyMap = {
         {SDLK_RETURN, EventKeyboard::KeyCode::KEY_ENTER},
+        {SDLK_KP_ENTER, EventKeyboard::KeyCode::KEY_KP_ENTER},
         {SDLK_ESCAPE, EventKeyboard::KeyCode::KEY_ESCAPE},
         {SDLK_BACKSPACE, EventKeyboard::KeyCode::KEY_BACKSPACE},
         {SDLK_TAB, EventKeyboard::KeyCode::KEY_TAB},
         {SDLK_SPACE, EventKeyboard::KeyCode::KEY_SPACE},
+        {SDLK_INSERT, EventKeyboard::KeyCode::KEY_INSERT},
+        {SDLK_HOME, EventKeyboard::KeyCode::KEY_HOME},
+        {SDLK_DELETE, EventKeyboard::KeyCode::KEY_DELETE},
+        {SDLK_END, EventKeyboard::KeyCode::KEY_END},
+        {SDLK_PAGEUP, EventKeyboard::KeyCode::KEY_PG_UP},
+        {SDLK_PAGEDOWN, EventKeyboard::KeyCode::KEY_PG_DOWN},
+        {SDLK_PAUSE, EventKeyboard::KeyCode::KEY_PAUSE},
+        {SDLK_PRINTSCREEN, EventKeyboard::KeyCode::KEY_PRINT},
         {SDLK_LEFT, EventKeyboard::KeyCode::KEY_LEFT_ARROW},
         {SDLK_RIGHT, EventKeyboard::KeyCode::KEY_RIGHT_ARROW},
         {SDLK_UP, EventKeyboard::KeyCode::KEY_UP_ARROW},
@@ -296,6 +305,16 @@ static EventKeyboard::KeyCode sdlKeyToCocos(SDL_Keycode key)
         {SDLK_RCTRL, EventKeyboard::KeyCode::KEY_RIGHT_CTRL},
         {SDLK_LALT, EventKeyboard::KeyCode::KEY_LEFT_ALT},
         {SDLK_RALT, EventKeyboard::KeyCode::KEY_RIGHT_ALT},
+        {SDLK_MINUS, EventKeyboard::KeyCode::KEY_MINUS},
+        {SDLK_EQUALS, EventKeyboard::KeyCode::KEY_EQUAL},
+        {SDLK_COMMA, EventKeyboard::KeyCode::KEY_COMMA},
+        {SDLK_PERIOD, EventKeyboard::KeyCode::KEY_PERIOD},
+        {SDLK_SLASH, EventKeyboard::KeyCode::KEY_SLASH},
+        {SDLK_SEMICOLON, EventKeyboard::KeyCode::KEY_SEMICOLON},
+        {SDLK_QUOTE, EventKeyboard::KeyCode::KEY_QUOTE},
+        {SDLK_LEFTBRACKET, EventKeyboard::KeyCode::KEY_LEFT_BRACE},
+        {SDLK_RIGHTBRACKET, EventKeyboard::KeyCode::KEY_RIGHT_BRACE},
+        {SDLK_BACKSLASH, EventKeyboard::KeyCode::KEY_BACK_SLASH},
     };
     auto it = keyMap.find(key);
     if (it != keyMap.end()) return it->second;
@@ -314,6 +333,26 @@ void GLViewImpl::handleSDLEvents()
         case SDL_MOUSEMOTION:
             if (!_touchActive)
                 onMouseEvent(event);
+            break;
+        case SDL_MOUSEWHEEL:
+            if (!_touchActive) {
+                float sx = (float)event.wheel.x;
+                float sy = (float)event.wheel.y;
+                if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+                    sx = -sx;
+                    sy = -sy;
+                }
+                if (sx != 0.0f || sy != 0.0f) {
+                    float glX = (_mouseX - _viewPortRect.origin.x) / _scaleX;
+                    float glY = _designResolutionSize.height - (_mouseY - _viewPortRect.origin.y) / _scaleY;
+                    EventMouse mouseEvent(EventMouse::MouseEventType::MOUSE_SCROLL);
+                    // Match Cocos desktop scroll convention: negative scrollY
+                    // represents upward scroll (positive Win32 WHEEL_DELTA).
+                    mouseEvent.setScrollData(sx, -sy);
+                    mouseEvent.setCursorPosition(glX, glY);
+                    Director::getInstance()->getEventDispatcher()->dispatchEvent(&mouseEvent);
+                }
+            }
             break;
         case SDL_KEYDOWN:
         case SDL_KEYUP:
