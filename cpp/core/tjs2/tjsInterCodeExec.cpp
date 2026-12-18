@@ -1627,14 +1627,36 @@ namespace TJS {
 
         tTJSVariantClosure clo = ra_code1->AsObjectClosureNoAddRef();
         tTJSVariant *name = TJS_GET_VM_REG_ADDR(DataArea, code[2]);
+        iTJSDispatch2 *objthis =
+            clo.ObjThis ? clo.ObjThis : ra[-1].AsObjectNoAddRef();
+
+        // KAG 3.2x (TJS2 2.4.13) scripts declare uninitialized class variables
+        // such as `var face;` on Layer subclasses without expecting them to
+        // replace inherited writable native properties. Preserve an existing
+        // writable native class property for uninitialized class-body `var`
+        // declarations while keeping TJS2 2.4.27+ shadowing semantics intact
+        // for initialized `var`, TJS properties, and read-only native props.
+        if(ContextType == ctClass &&
+           flags == (TJS_MEMBERENSURE | TJS_IGNOREPROP) &&
+           code[1] == TJS_TO_VM_REG_ADDR(-1) && code[3] == 0) {
+            tTJSVariant existing;
+            tjs_error get_hr = clo.PropGet(TJS_IGNOREPROP, name->GetString(),
+                                           name->GetHint(), &existing, objthis);
+            if(TJS_SUCCEEDED(get_hr) && existing.Type() == tvtObject) {
+                auto *native_prop = dynamic_cast<tTJSNativeClassProperty *>(
+                    existing.AsObjectNoAddRef());
+                if(native_prop && native_prop->HasSetter()) {
+                    return;
+                }
+            }
+        }
+
         tjs_error hr = clo.PropSetByVS(
             flags, name->AsStringNoAddRef(), TJS_GET_VM_REG_ADDR(ra, code[3]),
-            clo.ObjThis ? clo.ObjThis : ra[-1].AsObjectNoAddRef());
+            objthis);
         if(hr == TJS_E_NOTIMPL)
             hr = clo.PropSet(flags, name->GetString(), name->GetHint(),
-                             TJS_GET_VM_REG_ADDR(ra, code[3]),
-                             clo.ObjThis ? clo.ObjThis
-                                         : ra[-1].AsObjectNoAddRef());
+                             TJS_GET_VM_REG_ADDR(ra, code[3]), objthis);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(
                 hr, TJS_GET_VM_REG(DataArea, code[2]).GetString());
