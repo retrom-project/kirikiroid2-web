@@ -387,25 +387,33 @@ struct WindowEx {
         if(!webGeometry(obj, current, work)) return TJS_E_FAIL;
         const auto previous = instance->webPlacement;
         const auto target = instance->webPlacement.setMaximized(maximized, current, work);
-        if(target == current) return TJS_S_OK;
-        tTJSVariant width(target.width), height(target.height);
-        tTJSVariant *parameters[] = {&width, &height};
-        tjs_error status;
-        try {
-            status = obj->FuncCall(0, TJS_W("setSize"), nullptr, nullptr,
-                                   2, parameters, obj);
-        } catch(...) {
-            instance->webPlacement = previous;
-            throw;
+        if(target != current) {
+            tTJSVariant width(target.width), height(target.height);
+            tTJSVariant *parameters[] = {&width, &height};
+            tjs_error status;
+            try {
+                status = obj->FuncCall(0, TJS_W("setSize"), nullptr, nullptr,
+                                       2, parameters, obj);
+            } catch(...) {
+                instance->webPlacement = previous;
+                throw;
+            }
+            if(TJS_FAILED(status)) {
+                instance->webPlacement = previous;
+                return status;
+            }
+            // The Web SetSize path updates the draw area without posting this
+            // event; publish it only after geometry and placement agree.
+            static ttstr eventname(TJS_W("onResize"));
+            TVPPostEvent(obj, obj, eventname, 0, TVP_EPT_IMMEDIATE, 0, nullptr);
         }
-        if(TJS_FAILED(status)) {
-            instance->webPlacement = previous;
-            return status;
+        if(maximized) {
+            // Match Win32 ShowWindow(SW_MAXIMIZE): maximizing activates the
+            // window so Web input routing binds _currentWindowLayer even when
+            // pseudo-fullscreen bypasses Window.visible = true and fullScreen.
+            obj->FuncCall(0, TJS_W("bringToFront"), nullptr, nullptr, 0,
+                          nullptr, obj);
         }
-        // The Web SetSize path updates the draw area without posting this
-        // event; publish it only after geometry and placement agree.
-        static ttstr eventname(TJS_W("onResize"));
-        TVPPostEvent(obj, obj, eventname, 0, TVP_EPT_IMMEDIATE, 0, nullptr);
         return TJS_S_OK;
     }
 #endif

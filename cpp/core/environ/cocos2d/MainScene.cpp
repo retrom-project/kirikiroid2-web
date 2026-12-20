@@ -526,6 +526,8 @@ public:
 
     cocos2d::Node *GetPrimaryArea() override { return PrimaryLayerArea; }
 
+    tTJSNI_Window *GetNativeInstance() const { return TJSNativeInstance; }
+
     virtual Vec2 minContainerOffset() {
         const cocos2d::Size &size = getContentSize();
         float scale = _container->getScale();
@@ -2430,6 +2432,23 @@ void TVPMainScene::doStartup(float dt, std::string path) {
         pWin->setVisible(true);
         pWin = pWin->_prevWindow;
     }
+#ifdef __EMSCRIPTEN__
+    if(!_currentWindowLayer && _lastWindowLayer) {
+        TVPWindowLayer *activeWin = nullptr;
+        if(TVPMainWindow) {
+            for(TVPWindowLayer *w = _lastWindowLayer; w; w = w->_prevWindow) {
+                if(w->GetNativeInstance() == TVPMainWindow) {
+                    activeWin = w;
+                    break;
+                }
+            }
+        }
+        if(!activeWin) {
+            activeWin = _lastWindowLayer;
+        }
+        activeWin->SetVisible(true);
+    }
+#endif
 
     if(pGlobalCfgMgr->GetValue<bool>("showfps", false)) {
         _fpsLabel =
