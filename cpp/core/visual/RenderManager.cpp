@@ -3156,7 +3156,8 @@ public:
         }
         // ---------- ConstAlphaBlend ----------
         {
-            static tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend> method;
+            static tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend_HDA>
+                method;
             RegisterRenderMethod("ConstAlphaBlend", &method);
         }
         {
@@ -3709,9 +3710,8 @@ public:
             _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend")] =
                 [this](tTVPRenderMethod_Software *method) -> TAffuncFunc {
                 tjs_int opa =
-                    static_cast<
-                        tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend> *>(
-                        method)
+                    static_cast<tTVPRenderMethod_BltWithOpa<
+                        59, TVPConstAlphaBlend_HDA> *>(method)
                         ->opa;
                 if(TVP_BILINEAR_FORCE_COND ||
                    StretchType >= stFastLinear) { // bilinear interpolation

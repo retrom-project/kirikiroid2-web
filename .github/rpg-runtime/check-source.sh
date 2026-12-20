@@ -26,6 +26,7 @@ python3 .github/rpg-runtime/test-web-key-mapping.py
 node tests/web/shell_save_space.test.mjs
 python3 .github/rpg-runtime/test-image-header-sniff.py
 python3 .github/rpg-runtime/test-render-flip.py
+python3 .github/rpg-runtime/test-const-alpha-blend-hda.py
 python3 .github/rpg-runtime/test-software-quad-clip.py
 python3 .github/rpg-runtime/test-layered-window.py
 python3 .github/rpg-runtime/test-sqlite.py

@@ -389,6 +389,40 @@ tTVPMouseButton TVP_TMouseButton_To_tTVPMouseButton(int button) {
     return (tTVPMouseButton)button;
 }
 
+// Cocos2d-x Renderer::visitRenderQueue() unconditionally calls glEnable(GL_BLEND)
+// before GLOBALZ_ZERO without updating ccGLStateCache's cached blend factors.
+// Because SetBlending(GL_ONE, GL_ZERO) only disables GL_BLEND and leaves the
+// driver's blend factors untouched, a subsequent frame's DrawSprite with
+// BlendFunc::DISABLE hits the state cache and draws with stale alpha blending
+// against the cleared black framebuffer. Syncing GL blend state right before
+// DrawSprite's TrianglesCommand guarantees opaque presentation on every frame.
+class TVPWindowDrawSprite : public cocos2d::Sprite {
+    cocos2d::CustomCommand _syncBlendCmd;
+
+public:
+    static TVPWindowDrawSprite *create() {
+        auto *sprite = new (std::nothrow) TVPWindowDrawSprite();
+        if(sprite && sprite->init()) {
+            sprite->autorelease();
+            return sprite;
+        }
+        CC_SAFE_DELETE(sprite);
+        return nullptr;
+    }
+
+    void draw(cocos2d::Renderer *renderer, const cocos2d::Mat4 &transform,
+              uint32_t flags) override {
+        if(_blendFunc == cocos2d::BlendFunc::DISABLE) {
+            _syncBlendCmd.init(_globalZOrder, transform, flags);
+            _syncBlendCmd.func = []() {
+                cocos2d::GL::blendResetToCache();
+            };
+            renderer->addCommand(&_syncBlendCmd);
+        }
+        cocos2d::Sprite::draw(renderer, transform, flags);
+    }
+};
+
 // instead of TTVPWindowForm
 class TVPWindowLayer : public cocos2d::extension::ScrollView,
                        public iWindowLayer {
@@ -481,7 +515,7 @@ public:
     bool init() override {
         bool ret = inherit::init();
         setClippingToBounds(false);
-        DrawSprite = Sprite::create();
+        DrawSprite = TVPWindowDrawSprite::create();
         DrawSprite->setAnchorPoint(Vec2(0, 1)); // top-left
         PrimaryLayerArea = Node::create();
         // Both create() calls have already enrolled an autorelease debt.  Each
