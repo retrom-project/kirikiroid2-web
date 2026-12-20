@@ -275,5 +275,63 @@ int main(int argc, char **argv) {
             assert(TVPWebDecodePsbHeader(enc.data(), enc.size()));
             assert(enc == expected);
         }
+
+        // 5. Plaintext v2 PSB with trailing extra namesData entry (namesData.count
+        // > charset.count) and optional encrypt offset == 0 passes untouched.
+        {
+            std::vector<std::uint8_t> plain(40, 0);
+            plain[0] = 'P'; plain[1] = 'S'; plain[2] = 'B';
+            plain[4] = 2;
+            pushArr1(plain, {1, 0, 1});
+            pushArr1(plain, {0, 2, 0, 0}); // 4 entries vs 3 in charset
+            pushArr1(plain, {1});
+            const std::uint32_t offEntries =
+                static_cast<std::uint32_t>(plain.size());
+            plain.push_back(0x21u);
+            pushArr1(plain, {0});
+            pushArr1(plain, {0});
+            plain.push_back(0x04u);
+            const std::uint32_t offStrings =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {0});
+            const std::uint32_t offStringsData =
+                static_cast<std::uint32_t>(plain.size());
+            plain.push_back('x');
+            plain.push_back(0);
+            const std::uint32_t offChunks =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {});
+            const std::uint32_t offChunkLens =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {});
+            const std::uint32_t offChunkData =
+                static_cast<std::uint32_t>(plain.size());
+            write32(plain, 8, 40u);
+            write32(plain, 12, 40u);
+            write32(plain, 16, offStrings);
+            write32(plain, 20, offStringsData);
+            write32(plain, 24, offChunks);
+            write32(plain, 28, offChunkLens);
+            write32(plain, 32, offChunkData);
+            write32(plain, 36, offEntries);
+
+            auto copy1 = plain;
+            assert(TVPWebDecodePsbHeader(copy1.data(), copy1.size()));
+            assert(copy1 == plain);
+
+            // Also with offset_encrypt == 0 on plaintext v2 PSB.
+            auto plainZeroEnc = plain;
+            write32(plainZeroEnc, 8, 0u);
+            auto copy2 = plainZeroEnc;
+            assert(TVPWebDecodePsbHeader(copy2.data(), copy2.size()));
+            assert(copy2 == plainZeroEnc);
+
+            // Corrupted body with offset_encrypt == 0 must still be rejected
+            // rather than attempting encrypted body decryption from offset 0.
+            auto brokenZeroEnc = plainZeroEnc;
+            brokenZeroEnc[40] ^= 0xffu;
+            assert(!TVPWebDecodePsbHeader(brokenZeroEnc.data(),
+                                          brokenZeroEnc.size()));
+        }
     }
 }

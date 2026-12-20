@@ -118,7 +118,8 @@ namespace TVPWebPsbHeaderDetail {
 
     inline bool readBodyOffsets(const std::uint8_t *header,
                                 std::size_t headerLen, std::size_t size,
-                                BodyOffsets &o) {
+                                BodyOffsets &o,
+                                bool allowZeroEncrypt = false) {
         if(size < headerLen) return false;
         o.encrypt = read32(header + 8);
         o.names = read32(header + 12);
@@ -128,7 +129,10 @@ namespace TVPWebPsbHeaderDetail {
         o.chunkLengths = read32(header + 28);
         o.chunkData = read32(header + 32);
         o.entries = read32(header + 36);
-        return o.encrypt >= headerLen && o.encrypt <= o.names &&
+        const bool encryptOk =
+            (o.encrypt >= headerLen && o.encrypt <= o.names) ||
+            (allowZeroEncrypt && o.encrypt == 0 && o.names >= headerLen);
+        return encryptOk &&
             o.names < o.entries && o.entries <= o.strings &&
             o.strings <= o.stringsData && o.stringsData <= o.chunkOffsets &&
             o.chunkOffsets <= o.chunkLengths &&
@@ -138,7 +142,10 @@ namespace TVPWebPsbHeaderDetail {
     inline bool validateBody(const std::uint8_t *buf, std::size_t baseOffset,
                              std::size_t bufSize, const BodyOffsets &o,
                              bool allowPlainEdgeCases = false) {
-        if(o.encrypt < baseOffset || o.chunkOffsets < baseOffset ||
+        const bool encryptOk =
+            o.encrypt >= baseOffset ||
+            (allowPlainEdgeCases && o.encrypt == 0 && o.names >= baseOffset);
+        if(!encryptOk || o.names < baseOffset || o.chunkOffsets < baseOffset ||
            o.chunkOffsets - baseOffset > bufSize) {
             return false;
         }
@@ -154,8 +161,13 @@ namespace TVPWebPsbHeaderDetail {
             return false;
         }
         const std::size_t namesDataRel = namesRel + charset.nBytes;
-        if(!parseArray(buf, namesDataRel, entriesRel, namesData) ||
-           namesData.count != charset.count || readElem(namesData, 0) != 0) {
+        if(!parseArray(buf, namesDataRel, entriesRel, namesData)) {
+            return false;
+        }
+        const bool namesDataCountOk = allowPlainEdgeCases
+            ? (namesData.count >= charset.count)
+            : (namesData.count == charset.count);
+        if(!namesDataCountOk || readElem(namesData, 0) != 0) {
             return false;
         }
         const std::size_t nameIndexesRel = namesDataRel + namesData.nBytes;
@@ -609,7 +621,8 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     }
 
     BodyOffsets offsets{};
-    if(!readBodyOffsets(workingHeader.data(), headerLen, size, offsets)) {
+    if(!readBodyOffsets(workingHeader.data(), headerLen, size, offsets,
+                        !bodyFlagged)) {
         return false;
     }
 
@@ -619,7 +632,8 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     bool bodyDecoded = false;
 
     if(!plainBodyOk) {
-        if(!decodeEncryptedBody(data, offsets, decodedBody)) {
+        if(offsets.encrypt < headerLen || offsets.encrypt > offsets.names ||
+           !decodeEncryptedBody(data, offsets, decodedBody)) {
             return false;
         }
         bodyDecoded = true;
