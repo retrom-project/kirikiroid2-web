@@ -2402,11 +2402,13 @@ void TVPMainScene::doStartup(float dt, std::string path) {
     // update one frame
     update(0);
     //_ResotreGLStatues(); // already in update()
+#ifndef __EMSCRIPTEN__
     GLubyte handlerOpacity =
         pGlobalCfgMgr->GetValue<float>("menu_handler_opa", 0.15f) * 255;
     _gameMenu = TVPGameMainMenu::create(handlerOpacity);
     GameNode->addChild(_gameMenu, GAME_MENU_ORDER);
     _gameMenu->shrinkWithTime(1);
+#endif
     if(_consoleWin) {
         _consoleWin->removeFromParent();
         _consoleWin = nullptr;
@@ -2762,13 +2764,15 @@ void TVPMainScene::showWindowManagerOverlay(bool bVisible) {
                 return;
             _windowMgrOverlay = TVPWindowManagerOverlay::create();
             GameNode->addChild(_windowMgrOverlay, GAME_WINMGR_ORDER);
-            _gameMenu->setVisible(false);
+            if(_gameMenu)
+                _gameMenu->setVisible(false);
         }
     } else {
         if(_windowMgrOverlay) {
             _windowMgrOverlay->removeFromParent();
             _windowMgrOverlay = nullptr;
-            _gameMenu->setVisible(true);
+            if(_gameMenu)
+                _gameMenu->setVisible(true);
         }
     }
 }

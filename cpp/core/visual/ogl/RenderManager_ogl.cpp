@@ -481,7 +481,39 @@ class tTVPOGLTexture2D;
 struct GLVertexInfo {
     tTVPOGLTexture2D *tex;
     std::vector<GLfloat> vtx;
+    GLint filter = GL_LINEAR;
 };
+
+static void InsetLinearSubRectUVs(std::vector<GLfloat> &vtx,
+                                  unsigned int texW, unsigned int texH) {
+    if(vtx.size() < 2 || texW == 0 || texH == 0) return;
+    GLfloat minU = vtx[0], maxU = vtx[0];
+    GLfloat minV = vtx[1], maxV = vtx[1];
+    for(std::size_t i = 2; i + 1 < vtx.size(); i += 2) {
+        if(vtx[i] < minU) minU = vtx[i];
+        if(vtx[i] > maxU) maxU = vtx[i];
+        if(vtx[i + 1] < minV) minV = vtx[i + 1];
+        if(vtx[i + 1] > maxV) maxV = vtx[i + 1];
+    }
+    const GLfloat halfU = 0.5f / static_cast<GLfloat>(texW);
+    const GLfloat halfV = 0.5f / static_cast<GLfloat>(texH);
+    GLfloat clampMinU = (minU > 0.0f) ? (minU + halfU) : 0.0f;
+    GLfloat clampMaxU = (maxU < 1.0f) ? (maxU - halfU) : 1.0f;
+    if(clampMinU > clampMaxU) {
+        clampMinU = clampMaxU = 0.5f * (minU + maxU);
+    }
+    GLfloat clampMinV = (minV > 0.0f) ? (minV + halfV) : 0.0f;
+    GLfloat clampMaxV = (maxV < 1.0f) ? (maxV - halfV) : 1.0f;
+    if(clampMinV > clampMaxV) {
+        clampMinV = clampMaxV = 0.5f * (minV + maxV);
+    }
+    for(std::size_t i = 0; i + 1 < vtx.size(); i += 2) {
+        if(vtx[i] < clampMinU) vtx[i] = clampMinU;
+        else if(vtx[i] > clampMaxU) vtx[i] = clampMaxU;
+        if(vtx[i + 1] < clampMinV) vtx[i + 1] = clampMinV;
+        else if(vtx[i + 1] > clampMaxV) vtx[i + 1] = clampMaxV;
+    }
+}
 
 static bool _CurrentFBOValid = false;
 static GLuint _FBO; // common frame buffer object for all renderable texture
@@ -931,10 +963,12 @@ protected:
     unsigned char *PixelData = nullptr; // read only
     int PixelDataCounter = 0;
     float _scaleW = 1, _scaleH = 1;
+    GLint FilterMode = GL_LINEAR;
 
     tTVPOGLTexture2D(unsigned int w, unsigned int h, TVPTextureFormat::e format,
                      GLint mode = GL_LINEAR) :
-        iTVPTexture2D(w, h), Format(format) {
+        iTVPTexture2D(w, h), Format(format),
+        FilterMode(mode ? mode : GL_LINEAR) {
         if(mode) {
             glGenTextures(1, &texture);
             cocos2d::GL::bindTexture2D(texture);
@@ -1230,6 +1264,16 @@ public:
         }
     }
     void Bind(unsigned int i) { cocos2d::GL::bindTexture2DN(i, texture); }
+    virtual void SetFilterMode(GLint mode) {
+        if(!texture || FilterMode == mode) return;
+        FilterMode = mode;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+    }
+    virtual void GetBoundTextureSize(unsigned int &w, unsigned int &h) const {
+        w = internalW;
+        h = internalH;
+    }
 };
 
 static TVPTextureFormat::e _GetTextureFormatFromBPP(int bpp) {
@@ -1259,11 +1303,13 @@ class tTVPOGLTexture2D_split : public tTVPOGLTexture2D {
         //	uint32_t LastAccessTimeStamp;
         GLTextureInfoPoint Point;
         uint16_t Width = 0, Height = 0;
+        GLint FilterMode = GL_LINEAR;
     };
     //	std::vector<GLuint> UnusedTextureName;
     std::map<uint32_t /*GLTextureInfoIndexer.Index*/, GLTextureInfo>
         CachedTexture;
     tTVPBitmap *Bitmap;
+    GLTextureInfo *CurrentTexInfo = nullptr;
 
     void ClearTextureCache() {
         // 		for (GLuint& name : UnusedTextureName) {
@@ -1274,6 +1320,7 @@ class tTVPOGLTexture2D_split : public tTVPOGLTexture2D {
             cocos2d::GL::deleteTexture(it.second.Name);
         }
         CachedTexture.clear();
+        CurrentTexInfo = nullptr;
         texture = 0;
     }
 
@@ -1511,6 +1558,8 @@ public:
 
         TVPCheckMemory();
         texture = FetchGLTexture();
+        FilterMode = GL_LINEAR;
+        CurrentTexInfo = nullptr;
         glTexImage2D(GL_TEXTURE_2D, 0, internalfmt, internalW, internalH, 0,
                      pixfmt, GL_UNSIGNED_BYTE, tmp);
 
@@ -1572,8 +1621,10 @@ public:
             texinfo = &CachedTexture[indexer.Index];
             texinfo->Name = texture;
             texinfo->Point = indexer.Point;
+            texinfo->FilterMode = GL_LINEAR;
             UpdateTextureData(*texinfo, rc);
         }
+        CurrentTexInfo = texinfo;
 
         vtx.vtx.resize(n * 2);
         GLfloat *pt = &vtx.vtx.front();
@@ -1641,8 +1692,10 @@ public:
             texinfo->Name = texture;
             //	texinfo->LastAccessTimeStamp = 120;
             texinfo->Point = indexer.Point;
+            texinfo->FilterMode = GL_LINEAR;
             UpdateTextureData(*texinfo, rc);
         }
+        CurrentTexInfo = texinfo;
 
         vtx.vtx.resize(6 * 2);
         GLfloat *pt = &vtx.vtx.front();
@@ -1665,6 +1718,26 @@ public:
         pt[9] = smaxv;
         pt[10] = smaxu;
         pt[11] = smaxv;
+    }
+
+    void SetFilterMode(GLint mode) override {
+        if(Bitmap && CurrentTexInfo && CurrentTexInfo->Name == texture) {
+            if(!texture || CurrentTexInfo->FilterMode == mode) return;
+            CurrentTexInfo->FilterMode = mode;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+            return;
+        }
+        tTVPOGLTexture2D::SetFilterMode(mode);
+    }
+
+    void GetBoundTextureSize(unsigned int &w, unsigned int &h) const override {
+        if(Bitmap && CurrentTexInfo && CurrentTexInfo->Name == texture) {
+            w = CurrentTexInfo->Width;
+            h = CurrentTexInfo->Height;
+            return;
+        }
+        tTVPOGLTexture2D::GetBoundTextureSize(w, h);
     }
 };
 
@@ -1969,6 +2042,7 @@ public:
     bool IsBlendTarget() override { return !!BlendFunc; }
     virtual void ApplyTexture(unsigned int i, const GLVertexInfo &info) {
         info.tex->Bind(i);
+        info.tex->SetFilterMode(info.filter);
         glVertexAttribPointer(GetTexCoordAttr(i), 2, GL_FLOAT, GL_FALSE, 0,
                               &info.vtx.front());
     }
@@ -2465,6 +2539,7 @@ bool tTVPOGLTexture2D::RestoreNormalSize() {
         GLVertexInfo vtx;
         ApplyVertex(vtx, tTVPRect(0, 0, w, h));
         cocos2d::GL::bindTexture2D(texture);
+        SetFilterMode(GL_LINEAR);
         glVertexAttribPointer(method->GetTexCoordAttr(0), 2, GL_FLOAT, GL_FALSE,
                               0, &vtx.vtx.front());
         glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -2477,6 +2552,7 @@ bool tTVPOGLTexture2D::RestoreNormalSize() {
         cocos2d::GL::deleteTexture(texture);
 
         texture = newtex;
+        FilterMode = GL_LINEAR;
         internalW = intw;
         internalH = inth;
         _totalVMemSize += internalW * internalH * getPixelSize();
@@ -4577,7 +4653,15 @@ public:
 
         GLVertexInfo vtx;
         src->ApplyVertex(vtx, rcsrc);
+        const bool isOneToOneCopy =
+            src->_scaleW == dst->_scaleW && src->_scaleH == dst->_scaleH;
+        if(!isOneToOneCopy) {
+            unsigned int bw = 0, bh = 0;
+            src->GetBoundTextureSize(bw, bh);
+            InsetLinearSubRectUVs(vtx.vtx, bw, bh);
+        }
         cocos2d::GL::bindTexture2D(src->texture);
+        src->SetFilterMode(isOneToOneCopy ? GL_NEAREST : GL_LINEAR);
 
         glVertexAttribPointer(method->GetTexCoordAttr(0), 2, GL_FLOAT, GL_FALSE,
                               0, &vtx.vtx.front());
@@ -4604,6 +4688,19 @@ public:
 
     const char *GetName() override { return "OpenGL"; }
     bool IsSoftware() override { return false; }
+
+    tTVPBBStretchType _stretchType = stFastLinear;
+
+    int EnumParameterID(const char *name) override {
+        if(name && std::strcmp(name, "StretchType") == 0) return 1;
+        return -1;
+    }
+
+    void SetParameterInt(int id, int Value) override {
+        if(id == 1) {
+            _stretchType = static_cast<tTVPBBStretchType>(Value & stTypeMask);
+        }
+    }
     bool GetRenderStat(unsigned int &drawCount, uint64_t &vmemsize) override {
         drawCount = _drawCount;
         _drawCount = 0;
@@ -4634,6 +4731,7 @@ public:
         if(method->CustomProc &&
            method->CustomProc(method, tar, (tTVPOGLTexture2D *)reftar, &rctar,
                               textures)) {
+            _stretchType = stFastLinear;
             return;
         }
 
@@ -4670,6 +4768,20 @@ public:
             } else {
                 tex->ApplyVertex(texitem, textures[i].second);
             }
+            const tTVPRect &srcRect = textures[i].second;
+            const bool isOneToOne =
+                std::abs(srcRect.get_width()) == rctar.get_width() &&
+                std::abs(srcRect.get_height()) == rctar.get_height() &&
+                texitem.tex->_scaleW == tar->_scaleW &&
+                texitem.tex->_scaleH == tar->_scaleH;
+            if(isOneToOne || _stretchType == stNearest) {
+                texitem.filter = GL_NEAREST;
+            } else {
+                texitem.filter = GL_LINEAR;
+                unsigned int bw = 0, bh = 0;
+                texitem.tex->GetBoundTextureSize(bw, bh);
+                InsetLinearSubRectUVs(texitem.vtx, bw, bh);
+            }
         }
         tar->SyncPixel();
         if(method->tar_as_src) {
@@ -4693,6 +4805,7 @@ public:
                     rc.set_offsets(0, 0);
                 }
                 newtex->ApplyVertex(texitem, rc);
+                texitem.filter = GL_NEAREST;
                 // 			} else {
                 // 				tex->ApplyVertex(texitem,
                 // rctar);
@@ -4729,6 +4842,7 @@ public:
         glDrawArrays(GL_TRIANGLES, 0, 6);
         //}
         method->onFinish();
+        _stretchType = stFastLinear;
         CHECK_GL_ERROR_DEBUG();
         // #ifdef _DEBUG
         //         static bool check = false;
@@ -4793,6 +4907,14 @@ public:
             } else {
                 tex->ApplyVertex(texitem, textures[i].second, ptcount);
             }
+            if(_stretchType == stNearest) {
+                texitem.filter = GL_NEAREST;
+            } else {
+                texitem.filter = GL_LINEAR;
+                unsigned int bw = 0, bh = 0;
+                texitem.tex->GetBoundTextureSize(bw, bh);
+                InsetLinearSubRectUVs(texitem.vtx, bw, bh);
+            }
         }
         if(method->tar_as_src) {
             tTVPOGLTexture2D *tex = tar;
@@ -4818,6 +4940,7 @@ public:
                     tTVPRect rc(l, t, std::ceil(r), std::ceil(b));
                     if(!TVPIntersectRect(&rc, rcclip, rc)) {
                         // nothing to draw
+                        _stretchType = stFastLinear;
                         return;
                     }
                     l = rc.left;
@@ -4831,6 +4954,7 @@ public:
                     }
                     newtex->ApplyVertex(texitem, &pttar.front(), ptcount);
                 }
+                texitem.filter = GL_NEAREST;
             }
         }
         std::vector<GLfloat> pttar;
@@ -4892,6 +5016,7 @@ public:
         }
         glDrawArrays(GL_TRIANGLES, 0, ptcount);
         method->onFinish();
+        _stretchType = stFastLinear;
         CHECK_GL_ERROR_DEBUG();
         // #ifdef _DEBUG
         //         static bool check = false;
@@ -4952,6 +5077,7 @@ public:
 
         void ApplyTexture(unsigned int i, const GLVertexInfo &info) override {
             info.tex->Bind(i);
+            info.tex->SetFilterMode(info.filter);
             // glVertexAttribPointer(GetTexCoordAttr(i), 2, GL_FLOAT,
             // GL_FALSE, 0, &info.vtx.front());
         }
