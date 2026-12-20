@@ -65,7 +65,30 @@ int main() {
 
     kag.properties.clear();
     global.properties.clear();
-    assert(flush() == 0); // Independent native frameworks have no KAG callback.
+    assert(flush() == 0); // Independent native frameworks without mainWindow callback.
+
+    // Non-KAG3 main Window subclasses (e.g. MainWindow.SystemSave) flush
+    // in-memory slot index/metadata before host capture.
+    iTJSDispatch2 mainWindowObj, systemSaveFn;
+    systemSaveFn.function = true;
+    tTJSNI_Window mainWindowNative{&mainWindowObj};
+    TVPMainWindow = &mainWindowNative;
+    assert(flush() == 0); // No matching callback yet.
+    mainWindowObj.properties[L"SystemSave"] = tTJSVariant(&systemSaveFn);
+    bool windowFlushed = false;
+    systemSaveFn.onCall = [&](tTJSVariant *result, int count, tTJSVariant **) {
+        assert(count == 0);
+        assert(flush() == -4); // Reentry guard remains active.
+        windowFlushed = true;
+        *result = tTJSVariant();
+    };
+    assert(flush() == 1 && windowFlushed);
+    assert(systemSaveFn.calls == 1 && systemSaveFn.lastReceiver == &mainWindowObj);
+    assert((mainWindowObj.lastGetFlags & TJS_IGNOREPROP) != 0);
+    mainWindowObj.properties.clear();
+    TVPMainWindow = nullptr;
+
     testGlobal = nullptr;
     assert(native.references == 1 && kag.references == 1 && bound.references == 1);
+    assert(mainWindowObj.references == 1 && systemSaveFn.references == 1);
 }

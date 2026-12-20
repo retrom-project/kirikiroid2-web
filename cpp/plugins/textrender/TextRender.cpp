@@ -74,6 +74,12 @@ static tjs_uint32 s_hintEdgeColor = 0;
 static tjs_uint32 s_hintRuby = 0;
 static tjs_uint32 s_hintVertical = 0;
 static tjs_uint32 s_hintDelay = 0;
+static tjs_uint32 s_hintLink = 0;
+static tjs_uint32 s_hintLinkName = 0;
+static tjs_uint32 s_hintLeft = 0;
+static tjs_uint32 s_hintTop = 0;
+static tjs_uint32 s_hintWidth = 0;
+static tjs_uint32 s_hintHeight = 0;
 
 // ============================================================
 // TextRenderBase — 文本布局引擎（非 Layer 子类）。字段顺序由四个构造/析构链、
@@ -112,6 +118,7 @@ public:
         // appendChar 以 resize(size()+1)+back() 值初始化新槽。四目标扩容时都会
         // copy/AddRef 既有 RubyItem；iOS 的 split-buffer 交换也不是指针窃取式 move。
         std::vector<RubyItem> ruby;      // ruby 子标注
+        ttstr linkName;                  // 非空表示所属超链接名
 
         // 四目标的内联构造序列都只直接构造 text、把 graph 置零并默认构造 ruby；
         // 其余标量由 appendChar/kinsoku 分阶段填写。直接接收字符可避免额外的 ttstr
@@ -301,6 +308,7 @@ public:
     //   （tjsString.h:390 IsEmpty；空串 Alloc 返回 null，tjsVariantString.cpp:547），
     //   故 `!_curRubyText.IsEmpty()` 与四份二进制的底层指针非空判据一致。
     ttstr _curRubyText;
+    ttstr _curLinkName;
     // face hash 表（resolveFaceIndex intern：face 名→index）。四文件共同容器语义为
     // std::unordered_map<ttstr,int>。Android/libstdc++ 的默认构造展开带 bucket hint 10，
     // iOS/libc++ 的默认构造为空 bucket；这是标准库实现差异，不是源码显式参数。
@@ -492,6 +500,7 @@ public:
         _renderBottom = 0;
         _kinsokuUsed = 0;
         _curRubyText.Clear();
+        _curLinkName.Clear();
         _charBufCountdown = 0;
         _lineStartX = 0;
         _accumBuf.clear();
@@ -1000,6 +1009,11 @@ public:
                               &s_hintVertical);
                 dict.SetValue(TJS_W("delay"), (tjs_real)ci->renderPos, 512u,
                               &s_hintDelay);
+                if(!ci->linkName.IsEmpty()) {
+                    dict.SetValue(TJS_W("link"), (tjs_int)1, 512u, &s_hintLink);
+                    dict.SetValue(TJS_W("linkName"), ci->linkName, 512u,
+                                  &s_hintLinkName);
+                }
                 // 数值 SetValue 内部把 dictionary 转成 {Object=dict,ObjThis=dict}。
                 arr.SetValue((tjs_int32)offset, dict.GetDispatch(),
                              512u);
@@ -1007,6 +1021,181 @@ public:
         }
         tTJSVariant result(arr.GetDispatch(), arr.GetDispatch());
         return result;
+    }
+
+    tTJSVariant buildCharDict(const CharItem *ci) const {
+        ncbDictionaryAccessor dict;
+        ttstr faceName = getFaceName((tjs_uint32)ci->faceIndex);
+        dict.SetValue(TJS_W("graph"), (tjs_int)(ci->graph ? 1 : 0), 512u,
+                      &s_hintGraph);
+        dict.SetValue(TJS_W("text"), ci->text, 512u, &s_hintText);
+        dict.SetValue(TJS_W("x"), (tjs_real)ci->x, 512u, &s_hintX);
+        dict.SetValue(TJS_W("y"), (tjs_real)ci->y, 512u, &s_hintY);
+        dict.SetValue(TJS_W("cw"), (tjs_real)ci->cw, 512u, &s_hintCw);
+        dict.SetValue(TJS_W("size"), (tjs_real)ci->size, 512u, &s_hintSize);
+        dict.SetValue(TJS_W("face"), faceName, 512u, &s_hintFace);
+        dict.SetValue(TJS_W("color"), (tTVInteger)(tjs_uint32)ci->chColor,
+                      512u, &s_hintColor);
+        dict.SetValue(TJS_W("bold"), (tjs_int)(ci->bold ? 1 : 0), 512u,
+                      &s_hintBold);
+        dict.SetValue(TJS_W("italic"), (tjs_int)(ci->italic ? 1 : 0), 512u,
+                      &s_hintItalic);
+        dict.SetValue(TJS_W("shadow"), (tjs_int)(ci->shadow ? 1 : 0), 512u,
+                      &s_hintShadow);
+        dict.SetValue(TJS_W("edge"), (tjs_int)(ci->edge ? 1 : 0), 512u,
+                      &s_hintEdge);
+        dict.SetValue(TJS_W("shadowColor"),
+                      (tTVInteger)(tjs_uint32)ci->shadowColor, 512u,
+                      &s_hintShadowColor);
+        dict.SetValue(TJS_W("shadowDiff"), (tjs_int)(int)ci->shadowDiff, 512u,
+                      &s_hintShadowDiff);
+        dict.SetValue(TJS_W("edgeColor"),
+                      (tTVInteger)(tjs_uint32)ci->edgeColor, 512u,
+                      &s_hintEdgeColor);
+        if(!ci->ruby.empty()) {
+            tTJSVariant vRuby = buildRubyArray(ci->ruby);
+            dict.SetValue(TJS_W("ruby"), vRuby, 512u, &s_hintRuby);
+        }
+        dict.SetValue(TJS_W("vertical"), (tjs_int)(ci->vertical ? 1 : 0), 512u,
+                      &s_hintVertical);
+        dict.SetValue(TJS_W("delay"), (tjs_real)ci->renderPos, 512u,
+                      &s_hintDelay);
+        if(!ci->linkName.IsEmpty()) {
+            dict.SetValue(TJS_W("link"), (tjs_int)1, 512u, &s_hintLink);
+            dict.SetValue(TJS_W("linkName"), ci->linkName, 512u,
+                          &s_hintLinkName);
+        }
+        return tTJSVariant(dict.GetDispatch(), dict.GetDispatch());
+    }
+
+    tTJSVariant getLinkNames() {
+        ncbArrayAccessor arr;
+        std::vector<ttstr> seen;
+        tjs_int32 outIndex = 0;
+        for(const CharItem *ci : _charList) {
+            if(!ci || ci->linkName.IsEmpty()) continue;
+            bool exists = false;
+            for(const ttstr &prev : seen) {
+                if(prev == ci->linkName) {
+                    exists = true;
+                    break;
+                }
+            }
+            if(!exists) {
+                seen.push_back(ci->linkName);
+                arr.SetValue(outIndex++, ci->linkName, 512u);
+            }
+        }
+        return tTJSVariant(arr.GetDispatch(), arr.GetDispatch());
+    }
+
+    tTJSVariant getLinkRectsImpl(const ttstr &filterName, bool hasFilter) {
+        ncbArrayAccessor arr;
+        tjs_int32 outIndex = 0;
+        auto emitLineRuns = [&](const Line &line) {
+            bool inRun = false;
+            ttstr runName;
+            float left = 0, top = 0, right = 0, bottom = 0;
+            auto flushRun = [&]() {
+                if(!inRun) return;
+                ncbDictionaryAccessor rect;
+                rect.SetValue(TJS_W("left"), (tjs_real)left, 512u, &s_hintLeft);
+                rect.SetValue(TJS_W("top"), (tjs_real)top, 512u, &s_hintTop);
+                rect.SetValue(TJS_W("width"), (tjs_real)(right - left), 512u,
+                              &s_hintWidth);
+                rect.SetValue(TJS_W("height"), (tjs_real)(bottom - top), 512u,
+                              &s_hintHeight);
+                rect.SetValue(TJS_W("linkName"), runName, 512u,
+                              &s_hintLinkName);
+                arr.SetValue(outIndex++, rect.GetDispatch(), 512u);
+                inRun = false;
+            };
+            for(const CharItem &ci : line.chars) {
+                const bool match = !ci.linkName.IsEmpty() &&
+                    (!hasFilter || ci.linkName == filterName);
+                if(!match) {
+                    flushRun();
+                    continue;
+                }
+                const float cl = ci.x;
+                const float ct = ci.y;
+                const float cr = ci.x + (ci.cw > 0 ? ci.cw : ci.size);
+                const float cb = ci.y + ci.size;
+                if(!inRun || runName != ci.linkName) {
+                    flushRun();
+                    inRun = true;
+                    runName = ci.linkName;
+                    left = cl;
+                    top = ct;
+                    right = cr;
+                    bottom = cb;
+                } else {
+                    if(cl < left) left = cl;
+                    if(ct < top) top = ct;
+                    if(cr > right) right = cr;
+                    if(cb > bottom) bottom = cb;
+                }
+            }
+            flushRun();
+        };
+        for(const Line &line : _lineList) emitLineRuns(line);
+        if(!_pendingLine.chars.empty()) emitLineRuns(_pendingLine);
+        return tTJSVariant(arr.GetDispatch(), arr.GetDispatch());
+    }
+
+    static tjs_error getLinkRects(tTJSVariant *result, tjs_int numparams,
+                                  tTJSVariant **param, TextRenderBase *t) {
+        if(!t) return TJS_E_NATIVECLASSCRASH;
+        ttstr name;
+        bool hasFilter = false;
+        if(numparams >= 1 && param[0] && param[0]->Type() != tvtVoid) {
+            name = *param[0];
+            hasFilter = !name.IsEmpty();
+        }
+        if(result) *result = t->getLinkRectsImpl(name, hasFilter);
+        return TJS_S_OK;
+    }
+
+    static tjs_error getLinkCharacters(tTJSVariant *result, tjs_int numparams,
+                                       tTJSVariant **param,
+                                       TextRenderBase *t) {
+        if(!t) return TJS_E_NATIVECLASSCRASH;
+        ttstr name;
+        bool hasFilter = false;
+        if(numparams >= 1 && param[0] && param[0]->Type() != tvtVoid) {
+            name = *param[0];
+            hasFilter = !name.IsEmpty();
+        }
+        ncbArrayAccessor arr;
+        tjs_int32 outIndex = 0;
+        for(const CharItem *ci : t->_charList) {
+            if(!ci || ci->linkName.IsEmpty()) continue;
+            if(hasFilter && ci->linkName != name) continue;
+            tTJSVariant d = t->buildCharDict(ci);
+            arr.SetValue(outIndex++, d, 512u);
+        }
+        if(result) *result = tTJSVariant(arr.GetDispatch(), arr.GetDispatch());
+        return TJS_S_OK;
+    }
+
+    bool isLinkContains(ttstr linkName) {
+        if(linkName.IsEmpty()) return false;
+        for(const CharItem *ci : _charList) {
+            if(ci && ci->linkName == linkName) return true;
+        }
+        return false;
+    }
+
+    tTJSVariant getLinkOfPosition(tjs_real x, tjs_real y) {
+        for(const CharItem *ci : _charList) {
+            if(!ci || ci->linkName.IsEmpty()) continue;
+            const float cw = ci->cw > 0 ? ci->cw : ci->size;
+            if(x >= ci->x && x <= ci->x + cw && y >= ci->y &&
+               y <= ci->y + ci->size) {
+                return tTJSVariant(ci->linkName);
+            }
+        }
+        return tTJSVariant();
     }
     // 每个 RubyItem 形成 dict{text,x,y,size}；返回 variant 的 Object/ObjThis
     // 两槽都指向子数组，外层函数再负责写入 ruby 属性。
@@ -1143,6 +1332,7 @@ public:
         v.edgeColor = _curEdgeColor;
         v.shadowDiff = _curShadowDiff;
         v.faceIndex = _curFaceIndex;
+        v.linkName = _curLinkName;
         // ruby 分支只在横排且当前 ruby 文本非空时进入。
         if(!_vertical && !_curRubyText.IsEmpty()) {
             float rubyCw =
@@ -2041,6 +2231,11 @@ NCB_REGISTER_CLASS(TextRenderBase) {
     NCB_METHOD(calcLineOffset);
     NCB_METHOD(calcShowCount);
     NCB_METHOD(getCharacters);
+    NCB_METHOD(getLinkNames);
+    NCB_METHOD_RAW_CALLBACK(getLinkRects, &Class::getLinkRects, 0);
+    NCB_METHOD_RAW_CALLBACK(getLinkCharacters, &Class::getLinkCharacters, 0);
+    NCB_METHOD(isLinkContains);
+    NCB_METHOD(getLinkOfPosition);
 
     // ---- 22 RW properties ----
     NCB_PROPERTY(vertical, get_vertical, set_vertical);

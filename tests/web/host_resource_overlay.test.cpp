@@ -106,7 +106,12 @@ static char *krkr2_web_overlay_file_field(int index, int relative) {
 int main() {
     gOverlayFiles = {
         {"/unencrypted.xp3", "0/00.xp3"},
+        {"/patch2.xp3", "patch2.xp3"},
+        {"/patch3.xp3", "patch3.xp3"},
         {"/loose/override.tjs", "override.tjs"},
+        {"/loose/patch/000_01a.ks", "patch/000_01a.ks"},
+        {"/loose/p1/loose_dup.ks", "p1/loose_dup.ks"},
+        {"/loose/p2/loose_dup.ks", "p2/loose_dup.ks"},
     };
     gArchives["file://./unencrypted.xp3"] = {
         "uitexts.toml",
@@ -114,6 +119,16 @@ int main() {
         "e01_4.ks.scn",
         "a/dup.png",
         "b/dup.png",
+        "scenario/000_01a.ks",
+    };
+    gArchives["file://./patch2.xp3"] = {
+        "Storages.tjs",
+        "Config.tjs",
+        "override.tjs",
+    };
+    gArchives["file://./patch3.xp3"] = {
+        "Config.tjs",
+        "title.ini",
     };
 
     // 1. Before TVPProjectDir is initialized (e.g. TVPCheckArchive), overlay
@@ -158,6 +173,31 @@ int main() {
     gCurrentMedia = "file";
     assert(TVPWebFindResourceOverlay(ttstr("uitexts.toml")) ==
            ttstr("file://./unencrypted.xp3>uitexts.toml"));
+    // 6. Unique loose-file basename overrides colliding archive-member basename
+    //    (e.g. MoleBox patch/000_01a.ks over data.xp3>scenario/000_01a.ks),
+    //    while ambiguous loose basenames stay cleared.
+    assert(TVPWebFindResourceOverlay(ttstr("000_01a.ks")) ==
+           ttstr("file://./loose/patch/000_01a.ks"));
+    assert(TVPWebFindResourceOverlay(ttstr("loose_dup.ks")).IsEmpty());
+    assert(TVPWebFindResourceOverlay(ttstr("p1/loose_dup.ks")) ==
+           ttstr("file://./loose/p1/loose_dup.ks"));
+    // 7. Numbered KAG patch archives (patch2.xp3, patch3.xp3, ...) stay
+    //    deferred until Initialize.tjs probes patch2.xp3, so early bootstrap
+    //    scripts like Storages.tjs are not prematurely shadowed.
+    assert(TVPWebFindResourceOverlay(ttstr("file://./data.xp3>main/Storages.tjs")).IsEmpty());
+    assert(TVPWebFindResourceOverlay(ttstr("title.ini")).IsEmpty());
+    assert(gOpenedArchives.size() == 1);
+    assert(TVPWebFindResourceOverlay(ttstr("file://./patch2.xp3")).IsEmpty());
+    assert(gOpenedArchives.size() == 3);
+    assert(gOpenedArchives[1] == "file://./patch2.xp3");
+    assert(gOpenedArchives[2] == "file://./patch3.xp3");
+    assert(TVPWebFindResourceOverlay(ttstr("Config.tjs")) ==
+           ttstr("file://./patch3.xp3>Config.tjs"));
+    assert(TVPWebFindResourceOverlay(ttstr("title.ini")) ==
+           ttstr("file://./patch3.xp3>title.ini"));
+    // Loose files still outrank activated numbered patch archives.
+    assert(TVPWebFindResourceOverlay(ttstr("override.tjs")) ==
+           ttstr("file://./loose/override.tjs"));
     assert(krkr2_host_resource_overlay_abi() == 1);
     return 0;
 }

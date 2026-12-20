@@ -275,5 +275,96 @@ int main(int argc, char **argv) {
             assert(TVPWebDecodePsbHeader(enc.data(), enc.size()));
             assert(enc == expected);
         }
+
+        // 5. Plaintext v2 PSB with trailing extra namesData entry (namesData.count
+        // > charset.count) and optional encrypt offset == 0 passes untouched.
+        {
+            std::vector<std::uint8_t> plain(40, 0);
+            plain[0] = 'P'; plain[1] = 'S'; plain[2] = 'B';
+            plain[4] = 2;
+            pushArr1(plain, {1, 0, 1});
+            pushArr1(plain, {0, 2, 0, 0}); // 4 entries vs 3 in charset
+            pushArr1(plain, {1});
+            const std::uint32_t offEntries =
+                static_cast<std::uint32_t>(plain.size());
+            plain.push_back(0x21u);
+            pushArr1(plain, {0});
+            pushArr1(plain, {0});
+            plain.push_back(0x04u);
+            const std::uint32_t offStrings =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {0});
+            const std::uint32_t offStringsData =
+                static_cast<std::uint32_t>(plain.size());
+            plain.push_back('x');
+            plain.push_back(0);
+            const std::uint32_t offChunks =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {});
+            const std::uint32_t offChunkLens =
+                static_cast<std::uint32_t>(plain.size());
+            pushArr1(plain, {});
+            const std::uint32_t offChunkData =
+                static_cast<std::uint32_t>(plain.size());
+            write32(plain, 8, 40u);
+            write32(plain, 12, 40u);
+            write32(plain, 16, offStrings);
+            write32(plain, 20, offStringsData);
+            write32(plain, 24, offChunks);
+            write32(plain, 28, offChunkLens);
+            write32(plain, 32, offChunkData);
+            write32(plain, 36, offEntries);
+
+            auto copy1 = plain;
+            assert(TVPWebDecodePsbHeader(copy1.data(), copy1.size()));
+            assert(copy1 == plain);
+
+            // Also with offset_encrypt == 0 on plaintext v2 PSB.
+            auto plainZeroEnc = plain;
+            write32(plainZeroEnc, 8, 0u);
+            auto copy2 = plainZeroEnc;
+            assert(TVPWebDecodePsbHeader(copy2.data(), copy2.size()));
+            assert(copy2 == plainZeroEnc);
+
+            // Corrupted body with offset_encrypt == 0 must still be rejected
+            // rather than attempting encrypted body decryption from offset 0.
+            auto brokenZeroEnc = plainZeroEnc;
+            brokenZeroEnc[40] ^= 0xffu;
+            assert(!TVPWebDecodePsbHeader(brokenZeroEnc.data(),
+                                          brokenZeroEnc.size()));
+        }
+
+        // 6. Plaintext v3 and v4 PSBs that retain encrypt bit 0 (encrypt == 1)
+        // with a valid plaintext header & checksum must clear encrypt without
+        // XORing over the header, while invalid headers remain rejected.
+        {
+            auto buildPlainV3 = [&](std::uint8_t encFlag) {
+                auto v2 = buildV2(0);
+                std::vector<std::uint8_t> v(44, 0);
+                v[0] = 'P'; v[1] = 'S'; v[2] = 'B';
+                v[4] = 3; v[6] = encFlag;
+                v.insert(v.end(), v2.begin() + 40, v2.end());
+                for(std::size_t at = 8; at < 40; at += 4)
+                    write32(v, at, TVPWebPsbHeaderDetail::read32(v2.data() + at) + 4u);
+                write32(v, 40, TVPWebPsbHeaderDetail::checksum(v.data(), 44));
+                return v;
+            };
+            auto v3Flagged = buildPlainV3(1);
+            auto v3Expected = buildPlainV3(0);
+            assert(TVPWebDecodePsbHeader(v3Flagged.data(), v3Flagged.size()));
+            assert(v3Flagged == v3Expected);
+
+            auto v3Corrupt = buildPlainV3(1);
+            v3Corrupt[40] ^= 1u;
+            const auto v3Before = v3Corrupt;
+            assert(!TVPWebDecodePsbHeader(v3Corrupt.data(), v3Corrupt.size()));
+            assert(v3Corrupt == v3Before);
+
+            auto v4Flagged = toV4(buildV2(0), 1, false);
+            auto v4Expected = v4Flagged;
+            v4Expected[6] = 0;
+            assert(TVPWebDecodePsbHeader(v4Flagged.data(), v4Flagged.size()));
+            assert(v4Flagged == v4Expected);
+        }
     }
 }

@@ -19,6 +19,8 @@
 #define NCB_MODULE_NAME TJS_W("PackinOne.dll")
 #include "ncbind.hpp"
 
+extern void InitPlugin_CSVParser();
+
 static void loadSubPlugins()
 {
 	ncbAutoRegister::LoadModule(TJS_W("fstat.dll"));
@@ -28,7 +30,13 @@ static void loadSubPlugins()
 	ncbAutoRegister::LoadModule(TJS_W("layerExBTOA.dll"));
 	ncbAutoRegister::LoadModule(TJS_W("layerExImage.dll"));
 	ncbAutoRegister::LoadModule(TJS_W("layerExRaster.dll"));
-	ncbAutoRegister::LoadModule(TJS_W("csvParser.dll"));
+	if(!ncbAutoRegister::LoadModule(TJS_W("csvParser.dll"))) {
+		// Win32 PackinOne.dll embeds CSVParser directly in its V2Link() and
+		// registers global.CSVParser unconditionally on first link, even if
+		// an earlier script called Plugins.link("csvParser.dll") and mutated
+		// global.CSVParser. Mirror that binding behavior here.
+		InitPlugin_CSVParser();
+	}
 }
 
 NCB_PRE_REGIST_CALLBACK(loadSubPlugins);

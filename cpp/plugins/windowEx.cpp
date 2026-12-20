@@ -22,6 +22,7 @@ typedef unsigned long ULONG_PTR;
 #include "EventIntf.h"
 #include "WindowImpl.h"
 extern bool TVPGetScreenSize(tjs_int index, tjs_int &width, tjs_int &height);
+#include "WebWindowMetrics.h"
 #ifdef __EMSCRIPTEN__
 #include "WebDisplayMonitors.h"
 #include "WebWindowPlacement.h"
@@ -387,25 +388,33 @@ struct WindowEx {
         if(!webGeometry(obj, current, work)) return TJS_E_FAIL;
         const auto previous = instance->webPlacement;
         const auto target = instance->webPlacement.setMaximized(maximized, current, work);
-        if(target == current) return TJS_S_OK;
-        tTJSVariant width(target.width), height(target.height);
-        tTJSVariant *parameters[] = {&width, &height};
-        tjs_error status;
-        try {
-            status = obj->FuncCall(0, TJS_W("setSize"), nullptr, nullptr,
-                                   2, parameters, obj);
-        } catch(...) {
-            instance->webPlacement = previous;
-            throw;
+        if(!(target == current)) {
+            tTJSVariant width(target.width), height(target.height);
+            tTJSVariant *parameters[] = {&width, &height};
+            tjs_error status;
+            try {
+                status = obj->FuncCall(0, TJS_W("setSize"), nullptr, nullptr,
+                                       2, parameters, obj);
+            } catch(...) {
+                instance->webPlacement = previous;
+                throw;
+            }
+            if(TJS_FAILED(status)) {
+                instance->webPlacement = previous;
+                return status;
+            }
+            // The Web SetSize path updates the draw area without posting this
+            // event; publish it only after geometry and placement agree.
+            static ttstr eventname(TJS_W("onResize"));
+            TVPPostEvent(obj, obj, eventname, 0, TVP_EPT_IMMEDIATE, 0, nullptr);
         }
-        if(TJS_FAILED(status)) {
-            instance->webPlacement = previous;
-            return status;
+        if(maximized) {
+            // Match Win32 ShowWindow(SW_MAXIMIZE): maximizing activates the
+            // window so Web input routing binds _currentWindowLayer even when
+            // pseudo-fullscreen bypasses Window.visible = true and fullScreen.
+            obj->FuncCall(0, TJS_W("bringToFront"), nullptr, nullptr, 0,
+                          nullptr, obj);
         }
-        // The Web SetSize path updates the draw area without posting this
-        // event; publish it only after geometry and placement agree.
-        static ttstr eventname(TJS_W("onResize"));
-        TVPPostEvent(obj, obj, eventname, 0, TVP_EPT_IMMEDIATE, 0, nullptr);
         return TJS_S_OK;
     }
 #endif
@@ -460,9 +469,10 @@ struct WindowEx {
     static tjs_error getWindowRect(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                                    iTJSDispatch2 *obj) {
         WindowEx::GetHWND(obj);
-        if(r != nullptr) {
-            r->Clear();
+        if(r == nullptr) {
+            return TJS_S_OK;
         }
+        r->Clear();
 
         ncbPropAccessor ncbPropAcc{ obj };
         tjs_int left = ncbPropAcc.getIntValue(TJS_W("left"));
@@ -472,6 +482,9 @@ struct WindowEx {
         tTVPRect rect{ left, top, width + left, height + top };
 
         ncbDictionaryAccessor ncbDictAcc;
+        if(!ncbDictAcc.IsValid()) {
+            return TJS_E_FAIL;
+        }
 
         ncbDictAcc.SetValue(TJS_W("x"), rect.left);
         ncbDictAcc.SetValue(TJS_W("y"), rect.top);
@@ -519,6 +532,8 @@ struct WindowEx {
     // property maximized box
     static tjs_error getMaximizeBox(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                                     iTJSDispatch2 *obj) {
+        if(r)
+            *r = false;
         return TJS_S_OK;
     }
 
@@ -530,6 +545,8 @@ struct WindowEx {
     // property minimized box
     static tjs_error getMinimizeBox(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                                     iTJSDispatch2 *obj) {
+        if(r)
+            *r = false;
         return TJS_S_OK;
     }
 
@@ -682,8 +699,20 @@ struct WindowEx {
                                       tTJSVariant **p, iTJSDispatch2 *obj) {
         if(n < 2)
             return TJS_E_BADPARAMCOUNT;
-        tjs_int x = (p[0]->AsInteger()) & 0xFFFF;
-        tjs_int y = (p[1]->AsInteger()) & 0xFFFF;
+        const tjs_int x = static_cast<tjs_int>(p[0]->AsInteger());
+        const tjs_int y = static_cast<tjs_int>(p[1]->AsInteger());
+        if(r != nullptr) {
+            ncbPropAccessor props{ obj };
+            const WindowExWeb::Rect rect{
+                static_cast<int>(props.getIntValue(TJS_W("left"))),
+                static_cast<int>(props.getIntValue(TJS_W("top"))),
+                static_cast<int>(props.getIntValue(TJS_W("width"))),
+                static_cast<int>(props.getIntValue(TJS_W("height"))),
+            };
+            *r = static_cast<tjs_int>(WindowExWeb::hitTestClient(
+                static_cast<int>(x), static_cast<int>(y), rect, HTCLIENT,
+                HTNOWHERE));
+        }
         return TJS_S_OK;
     }
 
@@ -1120,8 +1149,13 @@ NCB_ATTACH_CLASS_WITH_HOOK(WindowEx, Window) {
     RawCallback(TJS_W("getNormalRect"), &Class::getNormalRect, 0);
     RawCallback(TJS_W("disableResize"), &Class::getDisableResize,
                 &Class::setDisableResize, 0);
+#ifdef __EMSCRIPTEN__
+    RawCallback(TJS_W("disableMove"), &Class::getDisableMove,
+                &Class::setDisableMove, 0);
+#else
     // RawCallback(TJS_W("disableMove"), &Class::getDisableMove,
     // &Class::setDisableMove, 0);
+#endif
     RawCallback(TJS_W("setOverlayBitmap"), &Class::setOverlayBitmap, 0);
     RawCallback(TJS_W("exSystemMenu"), &Class::getExSystemMenu,
                 &Class::setExSystemMenu, 0);
@@ -1447,6 +1481,17 @@ struct ConsoleEx {
     // getRect
     static tjs_error getRect(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                              iTJSDispatch2 *obj) {
+        if(r != nullptr) {
+            ncbDictionaryAccessor rect;
+            if(!rect.IsValid())
+                return TJS_E_FAIL;
+            rect.SetValue(TJS_W("x"), 0);
+            rect.SetValue(TJS_W("y"), 0);
+            rect.SetValue(TJS_W("w"), 0);
+            rect.SetValue(TJS_W("h"), 0);
+            auto *dis = rect.GetDispatch();
+            r->SetObject(dis, dis);
+        }
         return TJS_S_OK;
     }
 
@@ -1464,6 +1509,23 @@ struct ConsoleEx {
 
     static tjs_error getPlacement(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                                   iTJSDispatch2 *obj) {
+        if(r != nullptr) {
+            ncbDictionaryAccessor placement;
+            if(!placement.IsValid())
+                return TJS_E_FAIL;
+            placement.SetValue(TJS_W("flags"), 0);
+            placement.SetValue(TJS_W("showCmd"), 0);
+            placement.SetValue(TJS_W("minLeft"), 0);
+            placement.SetValue(TJS_W("minTop"), 0);
+            placement.SetValue(TJS_W("maxLeft"), 0);
+            placement.SetValue(TJS_W("maxTop"), 0);
+            placement.SetValue(TJS_W("normalLeft"), 0);
+            placement.SetValue(TJS_W("normalTop"), 0);
+            placement.SetValue(TJS_W("normalRight"), 0);
+            placement.SetValue(TJS_W("normalBottom"), 0);
+            auto *dis = placement.GetDispatch();
+            r->SetObject(dis, dis);
+        }
         return TJS_S_OK;
     }
 
@@ -1664,6 +1726,24 @@ struct System {
 
     static tjs_error getCursorPos(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                                   iTJSDispatch2 *obj) {
+        if(r == nullptr)
+            return TJS_S_OK;
+        tjs_int x = 0, y = 0;
+        if(TVPMainWindow != nullptr) {
+            TVPMainWindow->GetCursorPos(x, y);
+            if(auto *owner = TVPMainWindow->GetOwnerNoAddRef()) {
+                ncbPropAccessor props{ owner };
+                x += props.getIntValue(TJS_W("left"));
+                y += props.getIntValue(TJS_W("top"));
+            }
+        }
+        ncbDictionaryAccessor dict;
+        if(!dict.IsValid())
+            return TJS_E_FAIL;
+        dict.SetValue(TJS_W("x"), x);
+        dict.SetValue(TJS_W("y"), y);
+        auto *dis = dict.GetDispatch();
+        r->SetObject(dis, dis);
         return TJS_S_OK;
     }
 
@@ -1699,6 +1779,11 @@ struct System {
         if(TJS_FAILED(obj->PropGet(TJS_MEMBERMUSTEXIST, TJS_W("metrics"), 0,
                                    &tmp, obj))) {
             ncbDictionaryAccessor dict;
+            if(!dict.IsValid())
+                return TJS_E_FAIL;
+            for(const auto &entry : WindowExWeb::kSystemMetrics) {
+                dict.SetValue(ttstr(entry.name).c_str(), entry.id);
+            }
             tmp = dict;
             if(TJS_FAILED(obj->PropSet(TJS_MEMBERENSURE, TJS_W("metrics"), 0,
                                        &tmp, obj)))
@@ -1708,6 +1793,13 @@ struct System {
         tjs_int num = metrics.getIntValue(key.c_str(), -1);
         if(num < 0)
             return TJS_E_INVALIDPARAM;
+        if(r != nullptr) {
+            tjs_int screenW = 0, screenH = 0;
+            TVPGetScreenSize(0, screenW, screenH);
+            *r = static_cast<tjs_int>(WindowExWeb::resolveSystemMetric(
+                static_cast<int>(num), static_cast<int>(screenW),
+                static_cast<int>(screenH)));
+        }
         return TJS_S_OK;
     }
 
@@ -1720,6 +1812,8 @@ struct System {
         ttstr name(p[0]->AsStringNoAddRef());
         if(name == TJS_W(""))
             return TJS_E_INVALIDPARAM;
+        if(r != nullptr)
+            r->Clear();
         return TJS_S_OK;
     }
 
@@ -1727,6 +1821,8 @@ struct System {
                                      iTJSDispatch2 *objthis) {
         if(n < 1)
             return TJS_E_BADPARAMCOUNT;
+        if(r != nullptr)
+            *r = ttstr(*p[0]);
         return TJS_S_OK;
     }
 

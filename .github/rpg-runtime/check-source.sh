@@ -12,6 +12,7 @@ node tests/web/web_confirm.test.mjs
 node --check platforms/web/confirm-dialog.js
 python3 .github/rpg-runtime/test-display-monitors.py
 python3 .github/rpg-runtime/test-window-placement.py
+python3 .github/rpg-runtime/test-window-metrics.py
 python3 .github/rpg-runtime/test-plugin-module-name.py
 python3 .github/rpg-runtime/test-host-resource-overlay.py
 python3 .github/rpg-runtime/test-web-psb-header.py
@@ -25,6 +26,7 @@ python3 .github/rpg-runtime/test-web-key-mapping.py
 node tests/web/shell_save_space.test.mjs
 python3 .github/rpg-runtime/test-image-header-sniff.py
 python3 .github/rpg-runtime/test-render-flip.py
+python3 .github/rpg-runtime/test-const-alpha-blend-hda.py
 python3 .github/rpg-runtime/test-software-quad-clip.py
 python3 .github/rpg-runtime/test-layered-window.py
 python3 .github/rpg-runtime/test-sqlite.py

@@ -19,6 +19,7 @@
 // #include "cp932_uni.h"
 
 #include "BinaryStream.h"
+#include "UtilStreams.h"
 #include "MsgIntf.h"
 #include "SysInitIntf.h"
 #include "ComplexRect.h"
@@ -63,10 +64,14 @@ class tGenericFreeTypeFace : public tBaseFreeTypeFace {
 protected:
     FT_Face Face; //!< FreeType face オブジェクト
     tTJSBinaryStream *File; //!< tTJSBinaryStream オブジェクト
-    std::vector<ttstr> FaceNames; //!< Face名を列挙した配列
+    mutable std::vector<ttstr> FaceNames; //!< Face名を列挙した配列
+    mutable bool FaceNamesPopulated = false;
 
 private:
     FT_StreamRec Stream;
+    std::vector<FT_Byte> OwnedMemory;
+    const FT_Byte *MemoryBase = nullptr;
+    FT_Long MemorySize = 0;
 
 public:
     tGenericFreeTypeFace(const ttstr &fontname, tjs_uint32 options);
@@ -82,7 +87,7 @@ private:
                                 unsigned char *buffer, unsigned long count);
     static void CloseFunc(FT_Stream stream);
 
-    bool OpenFaceByIndex(tjs_uint index, FT_Face &face);
+    bool OpenFaceByIndex(tjs_uint index, FT_Face &face) const;
 };
 //---------------------------------------------------------------------------
 
@@ -111,43 +116,52 @@ tGenericFreeTypeFace::tGenericFreeTypeFace(const ttstr &fontname,
             TVPThrowExceptionMessage(TVPCannotOpenFontFile, fontname);
         }
 
+        const unsigned long fileSize =
+            static_cast<unsigned long>(File->GetSize());
+        if(auto *mem = dynamic_cast<tTVPMemoryStream *>(File)) {
+            MemoryBase =
+                static_cast<const FT_Byte *>(mem->GetInternalBuffer());
+            MemorySize = static_cast<FT_Long>(fileSize);
+        }
+#ifdef __EMSCRIPTEN__
+        else if(fileSize > 0) {
+            // Buffer non-memory font streams once in RAM so FreeType never
+            // issues tens of thousands of tiny WASM->JS VLFS seeks/reads.
+            OwnedMemory.resize(fileSize);
+            File->SetPosition(0);
+            File->ReadBuffer(OwnedMemory.data(), fileSize);
+            delete File;
+            File = nullptr;
+            MemoryBase = OwnedMemory.data();
+            MemorySize = static_cast<FT_Long>(fileSize);
+        }
+#endif
+
         // FT_StreamRec の各フィールドを埋める
         FT_StreamRec *fsr = &Stream;
         fsr->base = 0;
-        fsr->size = static_cast<unsigned long>(File->GetSize());
+        fsr->size = fileSize;
         fsr->pos = 0;
         fsr->descriptor.pointer = this;
         fsr->pathname.pointer = nullptr;
         fsr->read = IoFunc;
         fsr->close = CloseFunc;
 
-        // Face をそれぞれ開き、Face名を取得して FaceNames に格納する
-        tjs_uint face_num = 1;
-
-        FT_Face face = nullptr;
-
-        for(tjs_uint i = 0; i < face_num; i++) {
-            if(!OpenFaceByIndex(i, face)) {
-                FaceNames.push_back(ttstr());
-            } else {
-                const char *name = face->family_name;
-                ttstr wname;
-                TVPEncodeUTF8ToUTF16(wname, std::string(name));
-                FaceNames.push_back(wname);
-                face_num = face->num_faces;
-            }
-        }
-
-        if(face)
-            FT_Done_Face(face), face = nullptr;
-
-        // FreeType エンジンでファイルを開こうとしてみる
+        // Open the requested face directly; populate FaceNames lazily in
+        // GetFaceNameList() so we don't parse every face (and re-parse index)
+        // on every tGenericFreeTypeFace construction.
         tjs_uint index = TVP_GET_FACE_INDEX_FROM_OPTIONS(options);
         if(!OpenFaceByIndex(index, Face)) {
             // フォントを開けなかった
             TVPThrowExceptionMessage(TVPFontCannotBeUsed, fontname);
         }
     } catch(...) {
+        if(Face)
+            FT_Done_Face(Face), Face = nullptr;
+        if(File) {
+            delete File;
+            File = nullptr;
+        }
         throw;
     }
 }
@@ -179,6 +193,34 @@ FT_Face tGenericFreeTypeFace::GetFTFace() const { return Face; }
  * このフォントファイルが持っているフォントを配列として返す
  */
 void tGenericFreeTypeFace::GetFaceNameList(std::vector<ttstr> &dest) const {
+    if(!FaceNamesPopulated) {
+        FaceNamesPopulated = true;
+        if(Face && Face->num_faces == 1 && Face->face_index == 0) {
+            ttstr wname;
+            if(Face->family_name) {
+                TVPEncodeUTF8ToUTF16(wname, std::string(Face->family_name));
+            }
+            FaceNames.push_back(wname);
+        } else {
+            tjs_uint face_num = Face ? static_cast<tjs_uint>(Face->num_faces) : 1;
+            FT_Face face = nullptr;
+            for(tjs_uint i = 0; i < face_num; i++) {
+                if(!OpenFaceByIndex(i, face)) {
+                    FaceNames.push_back(ttstr());
+                } else {
+                    ttstr wname;
+                    if(face->family_name) {
+                        TVPEncodeUTF8ToUTF16(wname,
+                                             std::string(face->family_name));
+                    }
+                    FaceNames.push_back(wname);
+                    face_num = static_cast<tjs_uint>(face->num_faces);
+                }
+            }
+            if(face)
+                FT_Done_Face(face);
+        }
+    }
     dest = FaceNames;
 }
 //---------------------------------------------------------------------------
@@ -226,7 +268,8 @@ void tGenericFreeTypeFace::CloseFunc(FT_Stream stream) {}
  * @note	初めて Face を開く場合は face で指定する変数には nullptr
  * を入れておくこと
  */
-bool tGenericFreeTypeFace::OpenFaceByIndex(tjs_uint index, FT_Face &face) {
+bool tGenericFreeTypeFace::OpenFaceByIndex(tjs_uint index,
+                                           FT_Face &face) const {
     if(face)
         FT_Done_Face(face), face = nullptr;
 
@@ -237,8 +280,14 @@ bool tGenericFreeTypeFace::OpenFaceByIndex(tjs_uint index, FT_Face &face) {
 
     FT_Open_Args args;
     memset(&args, 0, sizeof(args));
-    args.flags = FT_OPEN_STREAM;
-    args.stream = &Stream;
+    if(MemoryBase && MemorySize > 0) {
+        args.flags = FT_OPEN_MEMORY;
+        args.memory_base = MemoryBase;
+        args.memory_size = MemorySize;
+    } else {
+        args.flags = FT_OPEN_STREAM;
+        args.stream = const_cast<FT_StreamRec *>(&Stream);
+    }
     args.driver = 0;
     args.num_params = 1;
     args.params = parameters;

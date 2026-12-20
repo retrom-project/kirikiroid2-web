@@ -182,11 +182,23 @@ int TVPEnumFontsProc(const ttstr &FontPath) {
         return 0;
     }
     int bufflen = Stream->GetSize();
+#ifdef __EMSCRIPTEN__
+    auto buf = std::make_shared<std::vector<FT_Byte>>(bufflen);
+    Stream->ReadBuffer(buf->data(), bufflen);
+    delete Stream;
+    return TVPInternalEnumFonts(
+        buf->data(), bufflen, FontPath,
+        [buf](TVPFontNamePathInfo *) -> tTJSBinaryStream * {
+            return new tTVPMemoryStream(
+                buf->data(), static_cast<tjs_uint>(buf->size()));
+        });
+#else
     std::vector<FT_Byte> buf;
     buf.resize(bufflen);
     Stream->ReadBuffer(&buf.front(), bufflen);
     delete Stream;
     return TVPInternalEnumFonts(&buf.front(), bufflen, FontPath, nullptr);
+#endif
 }
 
 tTJSBinaryStream *TVPCreateFontStream(const ttstr &fontname) {
@@ -402,15 +414,21 @@ ttstr TVPLoadWebCjkFallbackFont() {
     // Load only when a known Windows family is unavailable. This is a Web
     // font substitution, not a claim of SimSun metric or appearance parity.
     // Registering it here also leaves the previously chosen default intact.
-    auto data = cocos2d::FileUtils::getInstance()->getDataFromFile("NotoSansSC-Regular.otf");
-    if(!data.isNull()) {
-        TVPInternalEnumFonts(data.getBytes(), data.getSize(), "NotoSansSC-Regular.otf",
-            [](TVPFontNamePathInfo *info) -> tTJSBinaryStream * {
-                auto bytes = cocos2d::FileUtils::getInstance()->getDataFromFile(info->Path.AsStdString());
-                auto *stream = new tTVPMemoryStream();
-                stream->WriteBuffer(bytes.getBytes(), bytes.getSize());
-                stream->SetPosition(0);
-                return stream;
+    static cocos2d::Data sWebCjkFallbackFontData;
+    if(sWebCjkFallbackFontData.isNull()) {
+        sWebCjkFallbackFontData =
+            cocos2d::FileUtils::getInstance()->getDataFromFile(
+                "NotoSansSC-Regular.otf");
+    }
+    if(!sWebCjkFallbackFontData.isNull()) {
+        TVPInternalEnumFonts(
+            sWebCjkFallbackFontData.getBytes(),
+            sWebCjkFallbackFontData.getSize(),
+            "NotoSansSC-Regular.otf",
+            [](TVPFontNamePathInfo *) -> tTJSBinaryStream * {
+                return new tTVPMemoryStream(
+                    sWebCjkFallbackFontData.getBytes(),
+                    static_cast<tjs_uint>(sWebCjkFallbackFontData.getSize()));
             });
     }
     return TVPHasRegisteredFont(family) ? family : ttstr();

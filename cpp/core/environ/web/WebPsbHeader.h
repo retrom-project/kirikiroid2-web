@@ -118,7 +118,8 @@ namespace TVPWebPsbHeaderDetail {
 
     inline bool readBodyOffsets(const std::uint8_t *header,
                                 std::size_t headerLen, std::size_t size,
-                                BodyOffsets &o) {
+                                BodyOffsets &o,
+                                bool allowZeroEncrypt = false) {
         if(size < headerLen) return false;
         o.encrypt = read32(header + 8);
         o.names = read32(header + 12);
@@ -128,7 +129,10 @@ namespace TVPWebPsbHeaderDetail {
         o.chunkLengths = read32(header + 28);
         o.chunkData = read32(header + 32);
         o.entries = read32(header + 36);
-        return o.encrypt >= headerLen && o.encrypt <= o.names &&
+        const bool encryptOk =
+            (o.encrypt >= headerLen && o.encrypt <= o.names) ||
+            (allowZeroEncrypt && o.encrypt == 0 && o.names >= headerLen);
+        return encryptOk &&
             o.names < o.entries && o.entries <= o.strings &&
             o.strings <= o.stringsData && o.stringsData <= o.chunkOffsets &&
             o.chunkOffsets <= o.chunkLengths &&
@@ -138,7 +142,10 @@ namespace TVPWebPsbHeaderDetail {
     inline bool validateBody(const std::uint8_t *buf, std::size_t baseOffset,
                              std::size_t bufSize, const BodyOffsets &o,
                              bool allowPlainEdgeCases = false) {
-        if(o.encrypt < baseOffset || o.chunkOffsets < baseOffset ||
+        const bool encryptOk =
+            o.encrypt >= baseOffset ||
+            (allowPlainEdgeCases && o.encrypt == 0 && o.names >= baseOffset);
+        if(!encryptOk || o.names < baseOffset || o.chunkOffsets < baseOffset ||
            o.chunkOffsets - baseOffset > bufSize) {
             return false;
         }
@@ -154,8 +161,13 @@ namespace TVPWebPsbHeaderDetail {
             return false;
         }
         const std::size_t namesDataRel = namesRel + charset.nBytes;
-        if(!parseArray(buf, namesDataRel, entriesRel, namesData) ||
-           namesData.count != charset.count || readElem(namesData, 0) != 0) {
+        if(!parseArray(buf, namesDataRel, entriesRel, namesData)) {
+            return false;
+        }
+        const bool namesDataCountOk = allowPlainEdgeCases
+            ? (namesData.count >= charset.count)
+            : (namesData.count == charset.count);
+        if(!namesDataCountOk || readElem(namesData, 0) != 0) {
             return false;
         }
         const std::size_t nameIndexesRel = namesDataRel + namesData.nBytes;
@@ -567,32 +579,40 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     bool headerDecoded = false;
 
     if((encrypt & 1u) != 0) {
-        const auto first = read32(data + 8) ^ std::uint32_t(headerLen);
-        std::array<std::uint8_t, 56> accepted{};
-        bool found = false;
-        // The native stream refills when the remaining word becomes zero, so
-        // its first word can occupy one through four bytes. The header
-        // checksum and offsets validate the result before any input byte is
-        // changed.
-        for(unsigned width = 1; width <= 4; ++width) {
-            const auto mask = width == 4 ? UINT32_MAX :
-                (std::uint32_t(1) << (width * 8u)) - 1u;
-            const auto word = first & mask;
-            if(width > 1 && (word >> ((width - 1u) * 8u)) == 0) continue;
-            std::array<std::uint8_t, 56> candidate{};
-            std::copy_n(data, headerLen, candidate.data());
-            decryptRange(data + 8, candidate.data() + 8, headerLen - 8,
-                         seedFromFirstWord(word));
-            if(!valid(candidate.data(), headerLen, size)) continue;
-            if(found && !std::equal(candidate.begin(),
-                                    candidate.begin() + headerLen,
-                                    accepted.begin())) return false;
-            accepted = candidate;
-            found = true;
+        if(valid(data, headerLen, size)) {
+            // Repacked v3/v4 PSBs may leave header-encrypt bit 0 set on an
+            // already-plaintext header whose offsets and Adler-32 checksum
+            // already validate verbatim. Accept it and clear the flag without
+            // XORing over plaintext bytes.
+            headerDecoded = true;
+        } else {
+            const auto first = read32(data + 8) ^ std::uint32_t(headerLen);
+            std::array<std::uint8_t, 56> accepted{};
+            bool found = false;
+            // The native stream refills when the remaining word becomes zero, so
+            // its first word can occupy one through four bytes. The header
+            // checksum and offsets validate the result before any input byte is
+            // changed.
+            for(unsigned width = 1; width <= 4; ++width) {
+                const auto mask = width == 4 ? UINT32_MAX :
+                    (std::uint32_t(1) << (width * 8u)) - 1u;
+                const auto word = first & mask;
+                if(width > 1 && (word >> ((width - 1u) * 8u)) == 0) continue;
+                std::array<std::uint8_t, 56> candidate{};
+                std::copy_n(data, headerLen, candidate.data());
+                decryptRange(data + 8, candidate.data() + 8, headerLen - 8,
+                             seedFromFirstWord(word));
+                if(!valid(candidate.data(), headerLen, size)) continue;
+                if(found && !std::equal(candidate.begin(),
+                                        candidate.begin() + headerLen,
+                                        accepted.begin())) return false;
+                accepted = candidate;
+                found = true;
+            }
+            if(!found) return false;
+            workingHeader = accepted;
+            headerDecoded = true;
         }
-        if(!found) return false;
-        workingHeader = accepted;
-        headerDecoded = true;
     }
 
     const bool bodyFlagged = (encrypt & 2u) != 0;
@@ -609,7 +629,8 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     }
 
     BodyOffsets offsets{};
-    if(!readBodyOffsets(workingHeader.data(), headerLen, size, offsets)) {
+    if(!readBodyOffsets(workingHeader.data(), headerLen, size, offsets,
+                        !bodyFlagged)) {
         return false;
     }
 
@@ -619,7 +640,8 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     bool bodyDecoded = false;
 
     if(!plainBodyOk) {
-        if(!decodeEncryptedBody(data, offsets, decodedBody)) {
+        if(offsets.encrypt < headerLen || offsets.encrypt > offsets.names ||
+           !decodeEncryptedBody(data, offsets, decodedBody)) {
             return false;
         }
         bodyDecoded = true;

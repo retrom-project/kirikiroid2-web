@@ -48,18 +48,20 @@ void FreeTypeFontRasterizer::ApplyFallbackFace() {
     }
 }
 
+void FreeTypeFontRasterizer::ClearFaceCache() {
+    Face = nullptr;
+    FaceCache.clear();
+    if(FaceFallback) {
+        delete FaceFallback;
+        FaceFallback = nullptr;
+    }
+}
 FreeTypeFontRasterizer::FreeTypeFontRasterizer() :
     RefCount(0), Face(nullptr), LastBitmap(nullptr) {
     AddRef();
 }
 FreeTypeFontRasterizer::~FreeTypeFontRasterizer() {
-
-    delete Face;
-    Face = nullptr;
-    if(FaceFallback) {
-        delete FaceFallback;
-        FaceFallback = nullptr;
-    }
+    ClearFaceCache();
     TVPUninitializeFreeFont();
 }
 void FreeTypeFontRasterizer::AddRef() { RefCount++; }
@@ -68,13 +70,7 @@ void FreeTypeFontRasterizer::Release() {
     RefCount--;
     LastBitmap = nullptr;
     if(RefCount == 0) {
-
-        delete Face;
-        Face = nullptr;
-        if(FaceFallback) {
-            delete FaceFallback;
-            FaceFallback = nullptr;
-        }
+        ClearFaceCache();
         delete this;
     }
 }
@@ -99,18 +95,44 @@ void FreeTypeFontRasterizer::ApplyFont(const tTVPFont &font) {
     opt |= (font.Flags & TVP_TF_UNDERLINE) ? TVP_TF_UNDERLINE : 0;
     opt |= (font.Flags & TVP_TF_STRIKEOUT) ? TVP_TF_STRIKEOUT : 0;
     opt |= (font.Flags & TVP_TF_FONTFILE) ? TVP_FACE_OPTIONS_FILE : 0;
+    const tjs_uint32 keyOpt = opt & (TVP_FACE_OPTIONS_FILE | 0xff);
     bool recreate = false;
-    if(Face) {
-        if(Face->GetFontName() != stdname) {
-            delete Face;
-            Face = new tFreeTypeFace(stdname, opt);
+    if(!Face || Face->GetFontName() != stdname ||
+       FaceCache.empty() || FaceCache.back().Face.get() != Face ||
+       FaceCache.back().KeyOptions != keyOpt) {
+        tFreeTypeFace *cached = nullptr;
+        for(size_t i = 0; i < FaceCache.size(); ++i) {
+            if(FaceCache[i].KeyOptions == keyOpt &&
+               FaceCache[i].Name == stdname) {
+                cached = FaceCache[i].Face.get();
+                if(i + 1 < FaceCache.size()) {
+                    auto entry = std::move(FaceCache[i]);
+                    FaceCache.erase(FaceCache.begin() + i);
+                    FaceCache.push_back(std::move(entry));
+                }
+                break;
+            }
+        }
+        if(cached) {
+            Face = cached;
+        } else {
+            if(FaceCache.size() >= MaxCachedFaces) {
+                if(Face == FaceCache.front().Face.get()) {
+                    Face = nullptr;
+                }
+                FaceCache.erase(FaceCache.begin());
+            }
+            auto created = std::make_unique<tFreeTypeFace>(stdname, opt);
+            Face = created.get();
+            FaceCache.push_back(
+                CachedFace{stdname, keyOpt, std::move(created)});
             recreate = true;
         }
-    } else {
-        Face = new tFreeTypeFace(stdname, opt);
-        recreate = true;
     }
-    Face->SetHeight(font.Height < 0 ? -font.Height : font.Height);
+    const int targetHeight = font.Height < 0 ? -font.Height : font.Height;
+    if(recreate || Face->GetHeight() != targetHeight) {
+        Face->SetHeight(targetHeight);
+    }
     if(recreate == false) {
         if(font.Flags & TVP_TF_ITALIC) {
             Face->SetOption(TVP_TF_ITALIC);

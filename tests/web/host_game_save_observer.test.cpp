@@ -294,6 +294,48 @@ int main() {
     assert(TVPBeginGameSaveObservation() == nullptr);
     TVPStartupSuccess = true;
 
+    // Deferred settlement coalesces follow-up same-tick writes (e.g. system.bmp
+    // after savedata001.bmp, or global.sav after save1.sav) until next frame.
+    beforeEvents = testGameSaveEvents.size();
+    const auto beforeImages = testGameSaveImages.size();
+    outer = TVPBeginGameSaveObservation();
+    assert(outer && game_save_depth == 1 && testGameSaveEvents.size() == beforeEvents + 1);
+    const unsigned char thumb[4] = {10, 20, 30, 255};
+    TVPPublishGameSaveImage(outer, thumb, 1, 1);
+    assert(testGameSaveImages.size() == beforeImages + 1);
+    assert(testGameSaveImages.back().id == testGameSaveEvents.back().id);
+    TVPDeferGameSaveObservation(outer, true);
+    assert(game_save_depth == 1 && testGameSaveEvents.size() == beforeEvents + 1);
+    assert(observe() == 0);
+    // A nested structured save in the same tick stays coalesced and does not
+    // overwrite the outermost thumbnail or prematurely end the transaction.
+    inner = TVPBeginGameSaveObservation();
+    assert(inner && game_save_depth == 2);
+    TVPPublishGameSaveImage(inner, thumb, 1, 1);
+    assert(testGameSaveImages.size() == beforeImages + 1);
+    TVPDeferGameSaveObservation(inner, true);
+    assert(game_save_depth == 1 && testGameSaveEvents.size() == beforeEvents + 1);
+    deliverQueued();
+    assert(game_save_depth == 0 && testGameSaveEvents.size() == beforeEvents + 2);
+    assert(testGameSaveEvents.back().phase == 1 && testGameSaveEvents.back().success);
+
+    // Failures are never deferred; flush settles a waiting deferred save cleanly.
+    beforeEvents = testGameSaveEvents.size();
+    outer = TVPBeginGameSaveObservation();
+    TVPDeferGameSaveObservation(outer, false);
+    assert(game_save_depth == 0 && testGameSaveEvents.size() == beforeEvents + 2);
+    assert(!testGameSaveEvents.back().success);
+
+    beforeEvents = testGameSaveEvents.size();
+    outer = TVPBeginGameSaveObservation();
+    TVPDeferGameSaveObservation(outer, true);
+    assert(game_save_depth == 1);
+    assert(krkr2_host_flush_game_saves() == 0);
+    assert(game_save_depth == 0 && testGameSaveEvents.size() == beforeEvents + 2);
+    assert(testGameSaveEvents.back().success);
+    deliverQueued(); // Stale queued callback is a safe no-op.
+    assert(testGameSaveEvents.size() == beforeEvents + 2);
+
     result = tTJSVariant();
     wrapped = tTJSVariant();
     global.properties.clear();

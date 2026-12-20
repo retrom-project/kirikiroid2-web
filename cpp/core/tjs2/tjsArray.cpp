@@ -402,6 +402,9 @@ namespace TJS {
             ttstr mode;
             if(numparams >= 2 && param[1]->Type() != tvtVoid)
                 mode = *param[1];
+#ifdef __EMSCRIPTEN__
+            tTVPStructuredSaveObservation observed(name, mode, param[0]->Type() == tvtString);
+#endif
             iTJSTextWriteStream *stream =
                 TJSCreateTextStreamForWrite(name, mode);
             try {
@@ -426,6 +429,10 @@ namespace TJS {
                 throw;
             }
             stream->Destruct();
+
+#ifdef __EMSCRIPTEN__
+            observed.complete();
+#endif
 
             if(result)
                 *result = tTJSVariant(objthis, objthis);
