@@ -2035,11 +2035,6 @@ public:
                     }
                     break;
                 }
-                case TJS_W('L'): { // %L<name>;：超链接起止（空标签结束当前链接）
-                    tagAccum = scanTagUntil(p, &i, len, TJS_W(';'));
-                    _curLinkName = tagAccum;
-                    break;
-                }
                 case TJS_W('l'): { // %l：标签到 ';' → TJS_atoi（仅校验，无字段写）
                     tagAccum = scanTagUntil(p, &i, len,
                                             TJS_W(';'));
