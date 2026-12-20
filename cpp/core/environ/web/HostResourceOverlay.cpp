@@ -61,6 +61,7 @@ struct ResourceOverlay {
         }
         std::sort(files.begin(), files.end());
         std::map<std::string, std::string> entries;
+        std::map<std::string, std::string> archiveNames;
         for(const auto &[relative, path] : files) {
             const auto key = resourceKey(ttstr(relative));
             if(key.size() < 4 || key.substr(key.size() - 4) != ".xp3") continue;
@@ -70,20 +71,31 @@ struct ResourceOverlay {
             for(tjs_uint i = 0; i < archive->GetCount(); ++i) {
                 if(entries.size() >= 100000) throw std::runtime_error("Resource overlay entry limit");
                 const auto member = archive->GetName(i);
-                entries[resourceKey(member)] = (normalized + TJS_W(">") + member).AsStdString();
+                const auto memberKey = resourceKey(member);
+                const auto memberPath = (normalized + TJS_W(">") + member).AsStdString();
+                entries[memberKey] = memberPath;
             }
         }
+        for(const auto &[key, path] : entries) {
+            const auto name = basename(key);
+            const auto [it, inserted] = archiveNames.emplace(name, path);
+            if(!inserted) it->second.clear(); // Ambiguous archive basenames cannot select a resource.
+        }
         // Loose files override archive members; whole base archives stay intact.
+        std::map<std::string, std::string> looseNames;
         for(const auto &[relative, path] : files) {
             const auto key = resourceKey(ttstr(relative));
             if(key.size() >= 4 && key.substr(key.size() - 4) == ".xp3") continue;
-            entries[key] = overlayStorageName(path).AsStdString();
-        }
-        std::map<std::string, std::string> names;
-        for(const auto &[key, path] : entries) {
+            const auto loosePath = overlayStorageName(path).AsStdString();
+            entries[key] = loosePath;
             const auto name = basename(key);
-            const auto [it, inserted] = names.emplace(name, path);
-            if(!inserted) it->second.clear(); // Ambiguous basenames cannot select a resource.
+            const auto [it, inserted] = looseNames.emplace(name, loosePath);
+            if(!inserted) it->second.clear(); // Ambiguous loose basenames cannot select a resource.
+        }
+        // A unique loose-file basename overrides any colliding archive-member basename.
+        std::map<std::string, std::string> names = std::move(archiveNames);
+        for(const auto &[name, path] : looseNames) {
+            names[name] = path;
         }
         exact.swap(entries);
         unique_names.swap(names);
