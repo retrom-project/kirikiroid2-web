@@ -387,7 +387,7 @@ struct WindowEx {
         if(!webGeometry(obj, current, work)) return TJS_E_FAIL;
         const auto previous = instance->webPlacement;
         const auto target = instance->webPlacement.setMaximized(maximized, current, work);
-        if(target != current) {
+        if(!(target == current)) {
             tTJSVariant width(target.width), height(target.height);
             tTJSVariant *parameters[] = {&width, &height};
             tjs_error status;
