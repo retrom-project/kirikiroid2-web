@@ -433,8 +433,8 @@ void InitPlugin_CSVParser() {
 
     if(global) {
 
-        // Arary クラスメンバー取得
-        {
+        // Array クラスメンバー取得
+        if(!ArrayClearMethod) {
             tTJSVariant varScripts;
             TVPExecuteExpression(TJS_W("Array"), &varScripts);
             iTJSDispatch2 *dispatch = varScripts.AsObjectNoAddRef();
