@@ -2993,6 +2993,42 @@ static bool computeClippedQuadBounds(const tTVPPointD &p0,
     return true;
 }
 
+// Convert KiriKiri exclusive pixel-corner source quad coordinates (e.g.
+// [refrect.left..refrect.right) x [refrect.top..refrect.bottom)) into a tight
+// source sub-rectangle and OpenCV pixel-center coordinates (where pixel (0, 0)
+// has center (0, 0) and spans [-0.5, 0.5)), matching dstpt from AffineBlt.
+static bool computeSoftwareQuadSourceRegion(const tTVPPointD &lt,
+                                            const tTVPPointD &rt,
+                                            const tTVPPointD &rb,
+                                            const tTVPPointD &lb,
+                                            bool isSrcRect,
+                                            tjs_int srcWidth,
+                                            tjs_int srcHeight,
+                                            tTVPRect &rcsrc,
+                                            tTVPPointD outSrc[4]) {
+    const tTVPPointD raw[4] = { lt, rt, rb, lb };
+    if(isSrcRect) {
+        const tTVPRect srcBounds{ 0, 0, srcWidth, srcHeight };
+        if(!computeClippedQuadBounds(lt, rt, rb, lb, srcBounds, rcsrc)) {
+            return false;
+        }
+        for(int i = 0; i < 4; ++i) {
+            outSrc[i].x = raw[i].x - static_cast<double>(rcsrc.left) - 0.5;
+            outSrc[i].y = raw[i].y - static_cast<double>(rcsrc.top) - 0.5;
+        }
+        return true;
+    }
+    rcsrc = tTVPRect{ 0, 0, srcWidth, srcHeight };
+    if(rcsrc.get_width() <= 0 || rcsrc.get_height() <= 0) {
+        return false;
+    }
+    for(int i = 0; i < 4; ++i) {
+        outSrc[i].x = raw[i].x - 0.5;
+        outSrc[i].y = raw[i].y - 0.5;
+    }
+    return true;
+}
+
 static iTVPTexture2D *(*_createStaticTexture2D)(tTVPBitmap *bmp,
                                                 const void *pixel, int pitch,
                                                 unsigned int w, unsigned int h,
@@ -4107,11 +4143,22 @@ public:
             sdata = (const uint8_t *)src->GetPixelData();
 
             // upper-left, upper-right, bottom-right, bottom-left
+            tTVPRect rcsrc;
+            tTVPPointD srcCenterPts[4];
+            if(!computeSoftwareQuadSourceRegion(
+                   srcpt[0], srcpt[1], srcpt[5], srcpt[2], isSrcRect,
+                   src->GetWidth(), src->GetHeight(), rcsrc, srcCenterPts)) {
+                return;
+            }
             cv::Point2f pts_src[] = {
-                cv::Point2f(srcpt[0].x, srcpt[0].y),
-                cv::Point2f(srcpt[1].x + 1, srcpt[1].y),
-                cv::Point2f(srcpt[5].x + 1, srcpt[5].y + 1),
-                cv::Point2f(srcpt[2].x, srcpt[2].y + 1),
+                cv::Point2f(static_cast<float>(srcCenterPts[0].x),
+                            static_cast<float>(srcCenterPts[0].y)),
+                cv::Point2f(static_cast<float>(srcCenterPts[1].x),
+                            static_cast<float>(srcCenterPts[1].y)),
+                cv::Point2f(static_cast<float>(srcCenterPts[2].x),
+                            static_cast<float>(srcCenterPts[2].y)),
+                cv::Point2f(static_cast<float>(srcCenterPts[3].x),
+                            static_cast<float>(srcCenterPts[3].y)),
             };
             cv::Point2f pts_dst[] = {
                 cv::Point2f(dstpt[0].x - rcdest.left, dstpt[0].y - rcdest.top),
@@ -4120,46 +4167,9 @@ public:
                 cv::Point2f(dstpt[2].x - rcdest.left, dstpt[2].y - rcdest.top),
             };
 
-            cv::Mat src_img;
-            if(isSrcRect) {
-                tTVPRect rcsrc(0x7FFFFFFF, 0x7FFFFFFF, -1, -1);
-                for(int i = 0; i < 4; ++i) {
-                    const cv::Point2f &pt = pts_src[i];
-                    tjs_int x = pt.x;
-                    if(x < rcsrc.left)
-                        rcsrc.left = x;
-                    if(++x > rcsrc.right)
-                        rcsrc.right = x;
-                    tjs_int y = pt.y;
-                    if(y < rcsrc.top)
-                        rcsrc.top = y;
-                    if(++y > rcsrc.bottom)
-                        rcsrc.bottom = y;
-                }
-                tjs_int sw = src->GetWidth(), sh = src->GetHeight();
-                if(rcsrc.left < 0)
-                    rcsrc.left = 0;
-                if(rcsrc.top < 0)
-                    rcsrc.top = 0;
-                if(rcsrc.right > sw)
-                    rcsrc.right = sw;
-                if(rcsrc.bottom > sh)
-                    rcsrc.bottom = sh;
-                if(rcsrc.left >= rcsrc.right || rcsrc.top >= rcsrc.bottom) {
-                    return;
-                }
-                sdata += rcsrc.top * spitch + rcsrc.left * 4;
-                for(int i = 0; i < 4; ++i) {
-                    cv::Point2f &pt = pts_src[i];
-                    pt.x -= rcsrc.left;
-                    pt.y -= rcsrc.top;
-                }
-                src_img = cv::Mat(rcsrc.get_height(), rcsrc.get_width(),
-                                  CV_8UC4, (void *)sdata, spitch);
-            } else {
-                src_img = cv::Mat(src->GetHeight(), src->GetWidth(), CV_8UC4,
-                                  (void *)sdata, spitch);
-            }
+            sdata += rcsrc.top * spitch + rcsrc.left * 4;
+            cv::Mat src_img(rcsrc.get_height(), rcsrc.get_width(), CV_8UC4,
+                            (void *)sdata, spitch);
 
             cv::Size dst_size(rcdest.get_width(), rcdest.get_height());
             iTVPTexture2D *tmp =

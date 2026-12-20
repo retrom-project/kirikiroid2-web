@@ -96,6 +96,28 @@ int main() {
                rcdest.bottom == 200);
     }
 
+    // 6. Packed-atlas 90-degree rotated sub-rect surrounded by #FF00FF padding:
+    //    rcsrc must match the exact exclusive refrect [100, 200, 126, 226] with
+    //    zero padding pixels included, and OpenCV pixel-center source corners
+    //    must span [-0.5, 25.5] x [-0.5, 25.5] so every rotated destination
+    //    pixel maps strictly to integer source pixels [0..25] x [0..25].
+    {
+        const tTVPPointD slt{100.0, 200.0};
+        const tTVPPointD srt{126.0, 200.0};
+        const tTVPPointD srb{126.0, 226.0};
+        const tTVPPointD slb{100.0, 226.0};
+        tTVPRect rcsrc{0, 0, 0, 0};
+        tTVPPointD ptsSrc[4]{};
+        assert(computeSoftwareQuadSourceRegion(slt, srt, srb, slb, true, 512,
+                                               512, rcsrc, ptsSrc));
+        assert(rcsrc.left == 100 && rcsrc.top == 200 && rcsrc.right == 126 &&
+               rcsrc.bottom == 226);
+        assert(isDoubleEqual(ptsSrc[0].x, -0.5) && isDoubleEqual(ptsSrc[0].y, -0.5));
+        assert(isDoubleEqual(ptsSrc[1].x, 25.5) && isDoubleEqual(ptsSrc[1].y, -0.5));
+        assert(isDoubleEqual(ptsSrc[2].x, 25.5) && isDoubleEqual(ptsSrc[2].y, 25.5));
+        assert(isDoubleEqual(ptsSrc[3].x, -0.5) && isDoubleEqual(ptsSrc[3].y, 25.5));
+    }
+
     std::cout << "Software quad bounds clipping and parallelogram detection passed\n";
     return 0;
 }
