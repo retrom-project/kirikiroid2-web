@@ -1287,7 +1287,13 @@ public:
         const auto current = getContentSize();
         if(!WebFullScreen.setEnabled(enabled,
                 {static_cast<int>(current.width), static_cast<int>(current.height)})) return;
-        if(!enabled) {
+        if(enabled) {
+            // Match Win32 TTVPWindowForm::SetFullScreenMode(true), which sets
+            // WS_VISIBLE and calls BringToFront(). Without this, a window that
+            // enters fullscreen during startup before visible=true remains
+            // unactivated (_currentWindowLayer == nullptr) and drops all input.
+            SetVisible(true);
+        } else {
             const auto normal = WebFullScreen.normalSize();
             setContentSize(Size(normal.width, normal.height));
             ActualZoomNumer = ZoomNumer;

@@ -1120,8 +1120,13 @@ NCB_ATTACH_CLASS_WITH_HOOK(WindowEx, Window) {
     RawCallback(TJS_W("getNormalRect"), &Class::getNormalRect, 0);
     RawCallback(TJS_W("disableResize"), &Class::getDisableResize,
                 &Class::setDisableResize, 0);
+#ifdef __EMSCRIPTEN__
+    RawCallback(TJS_W("disableMove"), &Class::getDisableMove,
+                &Class::setDisableMove, 0);
+#else
     // RawCallback(TJS_W("disableMove"), &Class::getDisableMove,
     // &Class::setDisableMove, 0);
+#endif
     RawCallback(TJS_W("setOverlayBitmap"), &Class::setOverlayBitmap, 0);
     RawCallback(TJS_W("exSystemMenu"), &Class::getExSystemMenu,
                 &Class::setExSystemMenu, 0);
