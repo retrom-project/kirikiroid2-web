@@ -5,14 +5,25 @@
 #include "tjsCommHead.h"
 #include "CharacterData.h"
 #include "FontRasterizer.h"
+#include <memory>
+#include <vector>
 
 class FreeTypeFontRasterizer : public FontRasterizer {
+    struct CachedFace {
+        ttstr Name;
+        tjs_uint32 KeyOptions;
+        std::unique_ptr<class tFreeTypeFace> Face;
+    };
+    static constexpr size_t MaxCachedFaces = 16;
+
     tjs_int RefCount;
-    class tFreeTypeFace *Face; //!< Faceオブジェクト
+    class tFreeTypeFace *Face; //!< Active cached Face (non-owning)
+    std::vector<CachedFace> FaceCache;
     class tFreeTypeFace *FaceFallback = nullptr;
     class tTVPNativeBaseBitmap *LastBitmap;
     tTVPFont CurrentFont;
     void ApplyFallbackFace();
+    void ClearFaceCache();
 
 public:
     FreeTypeFontRasterizer();
