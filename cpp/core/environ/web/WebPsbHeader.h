@@ -579,32 +579,40 @@ inline bool TVPWebDecodePsbHeader(std::uint8_t *data, std::size_t size) {
     bool headerDecoded = false;
 
     if((encrypt & 1u) != 0) {
-        const auto first = read32(data + 8) ^ std::uint32_t(headerLen);
-        std::array<std::uint8_t, 56> accepted{};
-        bool found = false;
-        // The native stream refills when the remaining word becomes zero, so
-        // its first word can occupy one through four bytes. The header
-        // checksum and offsets validate the result before any input byte is
-        // changed.
-        for(unsigned width = 1; width <= 4; ++width) {
-            const auto mask = width == 4 ? UINT32_MAX :
-                (std::uint32_t(1) << (width * 8u)) - 1u;
-            const auto word = first & mask;
-            if(width > 1 && (word >> ((width - 1u) * 8u)) == 0) continue;
-            std::array<std::uint8_t, 56> candidate{};
-            std::copy_n(data, headerLen, candidate.data());
-            decryptRange(data + 8, candidate.data() + 8, headerLen - 8,
-                         seedFromFirstWord(word));
-            if(!valid(candidate.data(), headerLen, size)) continue;
-            if(found && !std::equal(candidate.begin(),
-                                    candidate.begin() + headerLen,
-                                    accepted.begin())) return false;
-            accepted = candidate;
-            found = true;
+        if(valid(data, headerLen, size)) {
+            // Repacked v3/v4 PSBs may leave header-encrypt bit 0 set on an
+            // already-plaintext header whose offsets and Adler-32 checksum
+            // already validate verbatim. Accept it and clear the flag without
+            // XORing over plaintext bytes.
+            headerDecoded = true;
+        } else {
+            const auto first = read32(data + 8) ^ std::uint32_t(headerLen);
+            std::array<std::uint8_t, 56> accepted{};
+            bool found = false;
+            // The native stream refills when the remaining word becomes zero, so
+            // its first word can occupy one through four bytes. The header
+            // checksum and offsets validate the result before any input byte is
+            // changed.
+            for(unsigned width = 1; width <= 4; ++width) {
+                const auto mask = width == 4 ? UINT32_MAX :
+                    (std::uint32_t(1) << (width * 8u)) - 1u;
+                const auto word = first & mask;
+                if(width > 1 && (word >> ((width - 1u) * 8u)) == 0) continue;
+                std::array<std::uint8_t, 56> candidate{};
+                std::copy_n(data, headerLen, candidate.data());
+                decryptRange(data + 8, candidate.data() + 8, headerLen - 8,
+                             seedFromFirstWord(word));
+                if(!valid(candidate.data(), headerLen, size)) continue;
+                if(found && !std::equal(candidate.begin(),
+                                        candidate.begin() + headerLen,
+                                        accepted.begin())) return false;
+                accepted = candidate;
+                found = true;
+            }
+            if(!found) return false;
+            workingHeader = accepted;
+            headerDecoded = true;
         }
-        if(!found) return false;
-        workingHeader = accepted;
-        headerDecoded = true;
     }
 
     const bool bodyFlagged = (encrypt & 2u) != 0;

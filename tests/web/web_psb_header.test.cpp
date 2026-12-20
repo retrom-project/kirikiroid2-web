@@ -333,5 +333,38 @@ int main(int argc, char **argv) {
             assert(!TVPWebDecodePsbHeader(brokenZeroEnc.data(),
                                           brokenZeroEnc.size()));
         }
+
+        // 6. Plaintext v3 and v4 PSBs that retain encrypt bit 0 (encrypt == 1)
+        // with a valid plaintext header & checksum must clear encrypt without
+        // XORing over the header, while invalid headers remain rejected.
+        {
+            auto buildPlainV3 = [&](std::uint8_t encFlag) {
+                auto v2 = buildV2(0);
+                std::vector<std::uint8_t> v(44, 0);
+                v[0] = 'P'; v[1] = 'S'; v[2] = 'B';
+                v[4] = 3; v[6] = encFlag;
+                v.insert(v.end(), v2.begin() + 40, v2.end());
+                for(std::size_t at = 8; at < 40; at += 4)
+                    write32(v, at, TVPWebPsbHeaderDetail::read32(v2.data() + at) + 4u);
+                write32(v, 40, TVPWebPsbHeaderDetail::checksum(v.data(), 44));
+                return v;
+            };
+            auto v3Flagged = buildPlainV3(1);
+            auto v3Expected = buildPlainV3(0);
+            assert(TVPWebDecodePsbHeader(v3Flagged.data(), v3Flagged.size()));
+            assert(v3Flagged == v3Expected);
+
+            auto v3Corrupt = buildPlainV3(1);
+            v3Corrupt[40] ^= 1u;
+            const auto v3Before = v3Corrupt;
+            assert(!TVPWebDecodePsbHeader(v3Corrupt.data(), v3Corrupt.size()));
+            assert(v3Corrupt == v3Before);
+
+            auto v4Flagged = toV4(buildV2(0), 1, false);
+            auto v4Expected = v4Flagged;
+            v4Expected[6] = 0;
+            assert(TVPWebDecodePsbHeader(v4Flagged.data(), v4Flagged.size()));
+            assert(v4Flagged == v4Expected);
+        }
     }
 }
