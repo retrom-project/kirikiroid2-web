@@ -294,6 +294,7 @@ private:
     bool ProcessSpecialTags; // whether to process special tags
     bool IgnoreCR; // CR is not interpreted as [r] tag when this is
                    // true
+    bool MultiLineTagEnabled; // allow multi-line tag continuation via '\' + ';'
     bool RecordingMacro; // recording a macro
     ttstr RecordingMacroStr; // recording macro content
     ttstr RecordingMacroName; // recording macro's name
@@ -396,7 +397,7 @@ private:
     void AttachTagList();
     bool ProcessAttribute(bool &condition, tTJSVariant &output,
                           const ttstr &name, const ttstr &value, bool entity,
-                          bool macroarg);
+                          bool macroarg, bool allowParamMacro = true);
 
 public:
     iTJSDispatch2 *GetNextTag();
@@ -416,6 +417,10 @@ public:
     void SetIgnoreCR(bool b) { IgnoreCR = b; }
 
     bool GetIgnoreCR() const { return IgnoreCR; }
+
+    void SetMultiLineTagEnabled(bool b) { MultiLineTagEnabled = b; }
+
+    bool GetMultiLineTagEnabled() const { return MultiLineTagEnabled; }
 
     void SetDebugLevel(tTVPKAGDebugLevel level) { DebugLevel = level; }
 
