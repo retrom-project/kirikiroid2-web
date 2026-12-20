@@ -198,7 +198,10 @@ bool TVPStartupSuccess = false;
 bool testLoopRegistered = false;
 bool testLoopPending = false;
 bool testLoopStopping = false;
-struct tTJSNI_Window {};
+struct tTJSNI_Window {
+    iTJSDispatch2 *owner = nullptr;
+    iTJSDispatch2 *GetOwnerNoAddRef() const { return owner; }
+};
 tTJSNI_Window *TVPMainWindow = nullptr;
 struct tTVPOnCloseInputEvent {
     tTJSNI_Window *window;
