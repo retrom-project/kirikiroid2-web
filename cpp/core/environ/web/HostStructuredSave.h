@@ -6,20 +6,28 @@
 
 // Web publication boundary; the original serializer owns the file and result.
 bool TVPIsImageBackedStructuredSave(const TJS::ttstr &name,
-                                  const TJS::ttstr &mode) noexcept;
+                                    const TJS::ttstr &mode) noexcept;
+void TVPNoteSavedLayerImage(const TJS::ttstr &name,
+                            const unsigned char *rgba, int width,
+                            int height) noexcept;
+void *TVPBeginStructuredSaveObservation(const TJS::ttstr &name,
+                                        const TJS::ttstr &mode,
+                                        bool string_name) noexcept;
 void *TVPBeginGameSaveObservation() noexcept;
 void TVPEndGameSaveObservation(void *call, bool success) noexcept;
+void TVPDeferGameSaveObservation(void *call, bool success) noexcept;
+void TVPPublishGameSaveImage(void *call, const unsigned char *rgba,
+                             int width, int height) noexcept;
 
 class tTVPStructuredSaveObservation final {
     void *call_;
 public:
     tTVPStructuredSaveObservation(const TJS::ttstr &name,
                                  const TJS::ttstr &mode, bool string_name)
-        : call_(string_name && TVPIsImageBackedStructuredSave(name, mode)
-                    ? TVPBeginGameSaveObservation() : nullptr) {}
+        : call_(TVPBeginStructuredSaveObservation(name, mode, string_name)) {}
     ~tTVPStructuredSaveObservation() { TVPEndGameSaveObservation(call_, false); }
     void complete() noexcept {
-        TVPEndGameSaveObservation(call_, true);
+        TVPDeferGameSaveObservation(call_, true);
         call_ = nullptr;
     }
     tTVPStructuredSaveObservation(const tTVPStructuredSaveObservation &) = delete;

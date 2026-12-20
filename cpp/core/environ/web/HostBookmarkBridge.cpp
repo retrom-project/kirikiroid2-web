@@ -210,6 +210,24 @@ public:
     }
 };
 
+std::unique_ptr<GameSaveCall> deferred_game_save;
+std::uint64_t deferred_save_generation = 0;
+
+void settleDeferredGameSave(std::uint64_t expected_gen,
+                            bool force = false) noexcept {
+    if(!deferred_game_save) return;
+    if(!force && deferred_save_generation != expected_gen) return;
+    auto owned = std::move(deferred_game_save);
+    const tTJSVariant result;
+    owned->complete(TJS_S_OK, result);
+}
+
+void flushDeferredGameSaveIfOnlyPending() noexcept {
+    if(deferred_game_save && game_save_depth == 1) {
+        settleDeferredGameSave(0, true);
+    }
+}
+
 // KAG3 thumbnails come from lockSnapshot(): it pile-copies fore.base, or keeps
 // the image a system menu locked before opening, so dialogs and save screens
 // on the primary layer are excluded. Host failures never affect the save call.
@@ -929,6 +947,7 @@ int scheduleKagLoad(tjs_int32 slot) noexcept {
 } // namespace
 
 void TVPWebRequestNativeExit(int status) {
+    flushDeferredGameSaveIfOnlyPending();
     if(native_exit_completed) return;
     if(native_exit_requested) {
         // An actual failure during pending normal shutdown must still reach
@@ -961,6 +980,35 @@ void TVPEndGameSaveObservation(void *call, bool success) noexcept {
     delete observed;
 }
 
+void TVPDeferGameSaveObservation(void *call, bool success) noexcept {
+    if(!call) return;
+    auto *observed = static_cast<GameSaveCall *>(call);
+    if(!success || !observed->outermost()) {
+        TVPEndGameSaveObservation(call, success);
+        return;
+    }
+    auto *director = cocos2d::Director::getInstance();
+    auto *scheduler = director ? director->getScheduler() : nullptr;
+    if(!scheduler) {
+        TVPEndGameSaveObservation(call, true);
+        return;
+    }
+    deferred_game_save.reset(observed);
+    const auto gen = ++deferred_save_generation;
+    scheduler->performFunctionInCocosThread([gen] {
+        settleDeferredGameSave(gen, false);
+    });
+}
+
+void TVPPublishGameSaveImage(void *call, const unsigned char *rgba,
+                             int width, int height) noexcept {
+    if(!call || !rgba || width < 1 || height < 1 ||
+       width > 8192 || height > 8192) return;
+    auto *observed = static_cast<GameSaveCall *>(call);
+    if(!observed->outermost() || observed->id() <= 0) return;
+    krkr2_host_publish_game_save_image(observed->id(), rgba, width, height);
+}
+
 // 0: startup/tick not ready; 1: native serializers and optional KAG observed;
 // -3: member read/write/detach failed; -5: TJS lookup/installation exception.
 extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_observe_game_saves() {
@@ -975,6 +1023,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_observe_game_saves() {
 // 0: no callback; 1: flushed; negative: failed (never silently export old data).
 static int flushNativeSystemData(bool closing) {
     if(!TVPStartupSuccess) return closing ? 0 : kBookmarkRejected;
+    if(krkr2_host_main_loop_is_idle()) flushDeferredGameSaveIfOnlyPending();
     if(game_save_depth != 0 || game_save_flushing ||
        !krkr2_host_main_loop_is_idle()) return kBookmarkRejected;
     try {
@@ -1018,6 +1067,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_flush_game_saves() {
 // paused JSPI frame drains; resume ticks so script dialogs can receive input.
 // Dispatch is not acceptance. Only native termination starts final export.
 extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_request_exit() {
+    if(krkr2_host_main_loop_is_idle()) flushDeferredGameSaveIfOnlyPending();
     if(!TVPStartupSuccess || native_exit_requested || game_save_depth != 0 ||
        game_save_flushing || !krkr2_host_main_loop_is_idle() || !TVPMainWindow)
         return kBookmarkRejected;
@@ -1034,6 +1084,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_request_exit() {
 // detach while the receiver is still valid, then run ordinary native teardown.
 extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_finalize_native_exit() {
     if(native_exit_completed) return kBookmarkSucceeded;
+    if(krkr2_host_main_loop_is_idle()) flushDeferredGameSaveIfOnlyPending();
     if(!native_exit_requested || native_exit_status != 0 || game_save_depth != 0 ||
        game_save_flushing || !krkr2_host_main_loop_is_idle()) return kBookmarkRejected;
     try {
@@ -1105,6 +1156,7 @@ krkr2_host_load_bookmark_state() {
 
 // Stop calls this after the JSPI stack drains, while the TJS objects are alive.
 extern "C" EMSCRIPTEN_KEEPALIVE void krkr2_host_cancel_bookmark_load() {
+    flushDeferredGameSaveIfOnlyPending();
     if(load_state.load() == kLoadPending) load_state.store(kBookmarkRejected);
     bootstrap_load.reset();
     pending_load.reset();

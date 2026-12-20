@@ -44,6 +44,9 @@
 #include "ConfigManager/IndividualConfigManager.h"
 #include "vkdefine.h"
 #include "RenderManager.h"
+#ifdef __EMSCRIPTEN__
+#include "../environ/web/HostStructuredSave.h"
+#endif
 #include <cstdlib>
 #include "FontImpl.h"
 
@@ -2812,6 +2815,35 @@ void tTJSNI_BaseLayer::SaveLayerImage(const ttstr &name, const ttstr &type) {
         throw;
     }
     dic->Release();
+#ifdef __EMSCRIPTEN__
+    if(MainImage && MainImage->Is32BPP()) {
+        const tjs_uint width = MainImage->GetWidth();
+        const tjs_uint height = MainImage->GetHeight();
+        if(width > 0 && height > 0 && width <= 8192 && height <= 8192) {
+            std::vector<unsigned char> rgba(
+                static_cast<std::size_t>(width) * height * 4);
+            for(tjs_uint y = 0; y < height; ++y) {
+                const auto *row = static_cast<const unsigned char *>(
+                    MainImage->GetScanLine(y));
+                unsigned char *out =
+                    rgba.data() + static_cast<std::size_t>(y) * width * 4;
+                for(tjs_uint x = 0; x < width; ++x, row += 4, out += 4) {
+                    out[0] = row[0];
+                    out[1] = row[1];
+                    out[2] = row[2];
+                    out[3] = 255;
+                }
+            }
+            TVPNoteSavedLayerImage(name, rgba.data(),
+                                   static_cast<int>(width),
+                                   static_cast<int>(height));
+        } else {
+            TVPNoteSavedLayerImage(name, nullptr, 0, 0);
+        }
+    } else {
+        TVPNoteSavedLayerImage(name, nullptr, 0, 0);
+    }
+#endif
     krkr2_wasm_motion_trace_layer_raw_probe_native(
         "saveLayerImage_0x80963C.leave", this);
 }
