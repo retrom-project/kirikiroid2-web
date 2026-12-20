@@ -23,6 +23,10 @@ set(_PLUGIN_SOURCES
     kirikiroid2.cpp
     lzfs.cpp
     json/jsonPlugin.cpp
+    DrawDeviceZ.cpp
+    mousehook.cpp
+    process.cpp
+    steam/FBFSteamPlugin.cpp
 )
 target_sources(${PROJECT_NAME} PRIVATE ${_PLUGIN_SOURCES})
 

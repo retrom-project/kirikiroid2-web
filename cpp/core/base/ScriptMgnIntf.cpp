@@ -834,10 +834,12 @@ void TVPExecuteStorage(const ttstr &name, iTJSDispatch2 *context,
                 try {
                     TVPExecuteStorage(name, context, result, isexpression, modestr);
                 } catch(const eTJS &e) {
-                    TVPAddLog(ttstr(TJS_W("(warning) AfterInit exception caught: ")) +
+                    TVPAddImportantLog(
+                        ttstr(TJS_W("(warning) AfterInit exception caught: ")) +
                         ttstr(e.GetMessage()));
                 } catch(...) {
-                    TVPAddLog(TJS_W("(warning) AfterInit exception caught (unknown)"));
+                    TVPAddImportantLog(
+                        TJS_W("(warning) AfterInit exception caught (unknown)"));
                 }
                 inAfterInit = false;
                 return;
