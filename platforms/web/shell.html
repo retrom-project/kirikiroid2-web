@@ -1028,7 +1028,7 @@
         // 2) IndexedDB write-through —— 存档空间持久化；
         // 3) 可选 WebDAV 存档回写；4) FSA 主机目录回写。
         VLFS.onWriteClose = function(path, data) {
-            if (data.length <= 8 * 1024 * 1024 && typeof FS !== 'undefined') {
+            if (data.length <= 8 * 1024 * 1024 && isFSReady()) {
                 try { writeFileToFS(path, data); } catch (e) {}
             }
             // 游戏可能把存档写在游戏目录内的 savedata/ 下（如千恋万花
@@ -1067,7 +1067,7 @@
         };
 
         VLFS.onUnlink = function(path) {
-            if (typeof FS !== 'undefined') {
+            if (isFSReady()) {
                 try { FS.unlink(path); } catch (e) {}
             }
             var isSavePath = isSaveStoragePath(path);
@@ -1156,7 +1156,7 @@
                 return prefix + path;
             },
             preRun: [function() {
-                FS.mkdir('/savedata');
+                ensureDir('/savedata');
                 applyRendererPreferenceFromUrl();
                 Module.addRunDependency('engine-singleton');
                 engineSingletonReady.then(function(acquired) {
@@ -1355,7 +1355,7 @@
         }
 
         function applyRendererPreferenceFromUrl() {
-            if (!rendererUrlParam || typeof FS === 'undefined') return;
+            if (!rendererUrlParam || !isFSReady()) return;
             try {
                 ensureDir('/save');
                 var path = '/save/GlobalPreference.xml';
@@ -1680,11 +1680,15 @@
         });
 
         // --- Common helpers ---
+        function isFSReady() {
+            return typeof FS !== 'undefined' && Boolean(FS.root);
+        }
+
         function waitForFS() {
             return new Promise(function(resolve) {
-                if (typeof FS !== 'undefined') { resolve(); return; }
+                if (isFSReady()) { resolve(); return; }
                 var check = setInterval(function() {
-                    if (typeof FS !== 'undefined') { clearInterval(check); resolve(); }
+                    if (isFSReady()) { clearInterval(check); resolve(); }
                 }, 50);
             });
         }
@@ -1694,7 +1698,12 @@
             var cur = '';
             for (var i = 0; i < parts.length; i++) {
                 cur += '/' + parts[i];
-                try { FS.mkdir(cur); } catch(e) {}
+                try {
+                    if (typeof FS.analyzePath === 'function' && FS.analyzePath(cur).exists) continue;
+                    FS.mkdir(cur);
+                } catch (e) {
+                    if (!e || (e.errno !== 20 && e.code !== 'EEXIST')) throw e;
+                }
             }
         }
 
@@ -1776,10 +1785,12 @@
             if (Module._saveSpaceId) {
                 statusElement.textContent = 'Restoring saves...';
                 idbRestoreSaves().then(function() {
+                    statusElement.textContent = 'Starting game...';
                     applyRendererPreferenceFromUrl();
                     releaseDep();
                 }).catch(function(e) {
                     console.warn('[IDB] Failed to restore saves:', e);
+                    statusElement.textContent = 'Starting game...';
                     applyRendererPreferenceFromUrl();
                     releaseDep();
                 });

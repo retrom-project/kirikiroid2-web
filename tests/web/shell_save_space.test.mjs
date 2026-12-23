@@ -18,6 +18,13 @@ const isSaveStoragePathSrc = extractBlock(html, 'function isSaveStoragePath(path
 const archiveResourceKeySrc = extractBlock(html, 'function archiveResourceKey(url)', '\n        }');
 const deriveSpaceSrc = extractBlock(html, 'function deriveUrlSaveSpaceId(resourceUrl, entryFile)', '\n        }');
 const autoSelectSrc = extractBlock(html, 'async function autoSelectSpace(resourceUrl, entryFile)', '\n        }');
+const isFSReadySrc = extractBlock(html, 'function isFSReady()', '\n        }');
+const waitForFSSrc = extractBlock(html, 'function waitForFS()', '\n        }');
+const ensureDirSrc = extractBlock(html, 'function ensureDir(path)', '\n        }');
+const writeFileToFSSrc = extractBlock(html, 'function writeFileToFS(fullPath, data)', '\n        }');
+const idbRestoreSavesSrc = extractBlock(html, 'async function idbRestoreSaves()', '\n        }');
+const preRunSrc = extractBlock(html, 'preRun: [function()', '\n            }],');
+const startGameSrc = extractBlock(html, 'function startGame()', '\n        }');
 
 // 1. Static guard: URL-param autoSelectSpace must NOT skip IndexedDB when hasFileSystemAPI is true.
 assert.ok(!autoSelectSrc.includes('hasFileSystemAPI'), 'autoSelectSpace must not bail out on hasFileSystemAPI');
@@ -27,6 +34,14 @@ assert.ok(html.includes('var userFileDepReady = false;'), 'Missing userFileDepRe
 assert.ok(html.includes('if (userFileDepReady) {\n                    Module.removeRunDependency(\'user-file\');'),
   'preRun must wait for userFileDepReady (after idbRestoreSaves) before removing user-file dependency');
 assert.ok(html.includes('idbDeleteFile(path)'), 'VLFS.onUnlink must delete removed save files from IndexedDB');
+
+// 2b. Static scan: shell.html must never invoke raw FS.mkdir(...) outside ensureDir(), preventing
+//     ErrnoError(EEXIST) races when idbRestoreSaves creates /savedata before Module.preRun executes.
+const mkdirCalls = [...html.matchAll(/\bFS\.mkdir\s*\(/g)].length;
+assert.equal(mkdirCalls, 1, `Expected FS.mkdir only inside ensureDir(), found ${mkdirCalls} occurrence(s)`);
+assert.ok(ensureDirSrc.includes('FS.mkdir('), 'ensureDir() must own the single FS.mkdir call');
+assert.ok(preRunSrc.includes("ensureDir('/savedata')"), 'preRun must use idempotent ensureDir(\'/savedata\')');
+assert.ok(isFSReadySrc.includes('FS.root'), 'isFSReady() must check FS.root before touching MEMFS');
 
 // 3. Execute extracted production functions in a sandboxed VM.
 function makeHarness({ search = '', lastSpace = null, idbShouldFail = false } = {}) {
@@ -132,6 +147,134 @@ function makeHarness({ search = '', lastSpace = null, idbShouldFail = false } = 
   await h.ctx.autoSelectSpace('/game.zip', '');
   assert.equal(h.Module._saveSpaceId, null);
   assert.ok(h.warnings.some((w) => w.includes('will not persist')));
+}
+
+// 4. Startup race regression (issue #48): idbRestoreSaves() creating /savedata before
+//    Module.preRun runs (e.g., slow wasm instantiation under CPU/SwiftShader contention)
+//    must NOT throw ErrnoError(EEXIST) or stall at "Restoring saves...".
+function makeStartupHarness({ savedFiles = [], fsRootReady = true } = {}) {
+  const dirs = new Set(['/']);
+  const files = new Map();
+  const overlayFiles = new Map();
+  const deps = new Set();
+  const removedDeps = [];
+  const logs = [];
+  const warnings = [];
+  class ErrnoError extends Error {
+    constructor(errno) {
+      super(`FS error ${errno}`);
+      this.name = 'ErrnoError';
+      this.errno = errno;
+    }
+  }
+  const FS = {
+    root: fsRootReady ? {} : null,
+    analyzePath(p) {
+      return { exists: dirs.has(p) || files.has(p) };
+    },
+    mkdir(p) {
+      if (!this.root) throw new ErrnoError(44);
+      if (dirs.has(p) || files.has(p)) throw new ErrnoError(20); // EEXIST
+      dirs.add(p);
+    },
+    writeFile(p, data) {
+      if (!this.root) throw new ErrnoError(44);
+      const dir = p.slice(0, p.lastIndexOf('/')) || '/';
+      if (!dirs.has(dir)) throw new ErrnoError(44); // ENOENT
+      files.set(p, new Uint8Array(data));
+    },
+  };
+  const Module = {
+    _saveSpaceId: 'url-true-remembrance',
+    addRunDependency(id) { deps.add(id); },
+    removeRunDependency(id) { deps.delete(id); removedDeps.push(id); },
+  };
+  const statusElement = { textContent: '' };
+  const ctx = {
+    Uint8Array,
+    setInterval,
+    clearInterval,
+    Promise,
+    FS,
+    Module,
+    VLFS: {
+      registerOverlayFile(p, data) { overlayFiles.set(p, data); },
+    },
+    filePicker: { classList: { remove() {} } },
+    loadingOverlay: { classList: { remove() {}, add() {} } },
+    statusElement,
+    progressFill: { style: { width: '' } },
+    gameFileReady: false,
+    userFileDepAdded: false,
+    userFileDepReady: false,
+    engineSingletonReady: Promise.resolve(true),
+    assetsLoaded: Promise.resolve(),
+    applyRendererPreferenceFromUrl() {},
+    idbLoadAll: async () => savedFiles,
+    console: {
+      log: (...a) => logs.push(a.join(' ')),
+      warn: (...a) => warnings.push(a.join(' ')),
+    },
+  };
+  const preRunFnSrc = preRunSrc.replace(/^preRun:\s*\[/, 'var runPreRun = ').replace(/\],$/, ';');
+  vm.runInNewContext(
+    `${isFSReadySrc}\n${waitForFSSrc}\n${ensureDirSrc}\n${writeFileToFSSrc}\n${idbRestoreSavesSrc}\n${startGameSrc}\n${preRunFnSrc}`,
+    ctx,
+  );
+  return { ctx, FS, dirs, files, overlayFiles, deps, removedDeps, statusElement, logs, warnings };
+}
+
+// 4a. Ordering A (the #48 race): startGame() + idbRestoreSaves() completes BEFORE preRun runs.
+{
+  const savedFiles = [
+    { path: '/savedata/data0.ksd', data: new Uint8Array([1, 2, 3]) },
+    { path: '/savedata/datasu.ksd', data: new Uint8Array([4, 5, 6]) },
+    { path: '/savedata/datasc.ksd', data: new Uint8Array([7, 8, 9]) },
+    { path: '/savedata/data1.ksd', data: new Uint8Array([10, 11]) },
+  ];
+  const h = makeStartupHarness({ savedFiles, fsRootReady: true });
+  h.ctx.startGame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.ctx.userFileDepReady, true);
+  assert.equal(h.dirs.has('/savedata'), true);
+  assert.equal(h.files.size, 4);
+  assert.equal(h.overlayFiles.size, 4);
+  assert.equal(h.statusElement.textContent, 'Starting game...');
+  assert.ok(h.logs.some((l) => l.includes('[IDB] Restored 4 save file(s)')));
+
+  // Now wasm finishes instantiating and Emscripten invokes preRun: must NOT throw ErrnoError(20).
+  assert.doesNotThrow(() => h.ctx.runPreRun());
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.deps.size, 0, `All run dependencies must clear, remaining: ${[...h.deps]}`);
+  assert.ok(h.removedDeps.includes('user-file'));
+  assert.equal(h.files.size, 4, 'Restored MEMFS saves must remain intact after preRun');
+}
+
+// 4b. Ordering B (normal): preRun runs BEFORE startGame() + idbRestoreSaves().
+{
+  const savedFiles = [{ path: '/savedata/datasu.ksd', data: new Uint8Array([9, 9]) }];
+  const h = makeStartupHarness({ savedFiles, fsRootReady: true });
+  assert.doesNotThrow(() => h.ctx.runPreRun());
+  assert.ok(h.deps.has('user-file'));
+  h.ctx.startGame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.deps.size, 0);
+  assert.equal(h.files.size, 1);
+  assert.equal(h.overlayFiles.size, 1);
+}
+
+// 4c. waitForFS() waits until FS.root is mounted (not merely typeof FS !== 'undefined').
+{
+  const savedFiles = [{ path: '/savedata/datasu.ksd', data: new Uint8Array([42]) }];
+  const h = makeStartupHarness({ savedFiles, fsRootReady: false });
+  let restored = false;
+  const p = h.ctx.idbRestoreSaves().then(() => { restored = true; });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(restored, false, 'idbRestoreSaves must wait until FS.root is ready');
+  h.FS.root = {};
+  await p;
+  assert.equal(restored, true);
+  assert.equal(h.files.size, 1);
 }
 
 console.log('Shell URL save-space selection, path matching, and restore-order tests passed');
