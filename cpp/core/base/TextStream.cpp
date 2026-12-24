@@ -12,6 +12,9 @@
 #include "tjsError.h"
 #include "CharacterSet.h"
 #include "BinaryStream.h"
+#ifdef __EMSCRIPTEN__
+#include "../environ/web/HostTextHook.h"
+#endif
 
 extern "C" int gbk_mbtowc(unsigned short *wc, const unsigned char *s);
 extern "C" int sjis_mbtowc(unsigned short *wc, const unsigned char *s);
@@ -485,7 +488,12 @@ public:
 
 iTJSTextReadStream *TVPCreateTextStreamForRead(const ttstr &name,
                                                const ttstr &mode) {
-    return new tTVPTextReadStream(name, mode);
+    iTJSTextReadStream *stream = new tTVPTextReadStream(name, mode);
+#ifdef __EMSCRIPTEN__
+    return TVPWebWrapTextReadStream(name, stream);
+#else
+    return stream;
+#endif
 }
 
 iTJSTextWriteStream *TVPCreateTextStreamForWrite(const ttstr &name,

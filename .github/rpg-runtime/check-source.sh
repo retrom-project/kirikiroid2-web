@@ -15,6 +15,7 @@ python3 .github/rpg-runtime/test-window-placement.py
 python3 .github/rpg-runtime/test-window-metrics.py
 python3 .github/rpg-runtime/test-plugin-module-name.py
 python3 .github/rpg-runtime/test-host-resource-overlay.py
+python3 .github/rpg-runtime/test-host-text-hook.py
 python3 .github/rpg-runtime/test-web-psb-header.py
 python3 .github/rpg-runtime/test-web-psb-shared-cache.py
 python3 .github/rpg-runtime/test-font-candidates.py

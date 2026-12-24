@@ -46,6 +46,7 @@
 #include "RenderManager.h"
 #ifdef __EMSCRIPTEN__
 #include "../environ/web/HostStructuredSave.h"
+#include "../environ/web/HostTextHook.h"
 #endif
 #include <cstdlib>
 #include "FontImpl.h"
@@ -4509,7 +4510,15 @@ void tTJSNI_BaseLayer::DrawText(tjs_int x, tjs_int y, const ttstr &text,
 
     color = TVPToActualColor(color);
 
-    MainImage->DrawText(ClipRect, x, y, text, TVP_REVRGB(color), met, opa,
+#ifdef __EMSCRIPTEN__
+    ttstr translated_text = text;
+    TVPWebTranslateDrawText(translated_text);
+    const ttstr &draw_text = translated_text;
+#else
+    const ttstr &draw_text = text;
+#endif
+
+    MainImage->DrawText(ClipRect, x, y, draw_text, TVP_REVRGB(color), met, opa,
                         HoldAlpha, aa, shadowlevel, TVP_REVRGB(shadowcolor),
                         shadowwidth, shadowofsx, shadowofsy, &r);
 

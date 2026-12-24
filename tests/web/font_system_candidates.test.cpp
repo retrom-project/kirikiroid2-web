@@ -13,6 +13,8 @@ void TVPGetAllFontList(std::vector<ttstr> &list) {
 #ifdef __EMSCRIPTEN__
 static int fallbackLoads = 0;
 static bool fallbackAvailable = true;
+static bool textHookFontPriority = false;
+bool TVPWebTextHookFontPriority() { return textHookFontPriority; }
 bool TVPHasRegisteredFont(const ttstr &name) {
     return std::find(registered.begin(), registered.end(), name) != registered.end();
 }
@@ -119,6 +121,17 @@ int main(int argc, char **argv) {
         registered.emplace_back(TJS_W("Unregistered family"));
         check(fonts.GetBeingFont(TJS_W("unregistered family")), defaultName,
             "known-family normalization leaked into an unknown family");
+        textHookFontPriority = true;
+        check(fonts.GetBeingFont(TJS_W("Source Han Sans JP Heavy")), TJS_W("Noto Sans SC"),
+            "TextHook font priority did not prioritize Web CJK font");
+        check(fonts.GetBeingFont(TJS_W("@Source Han Sans JP Heavy")), TJS_W("@Noto Sans SC"),
+            "TextHook font priority lost vertical family marker");
+        fallbackAvailable = false;
+        registered.erase(std::remove(registered.begin(), registered.end(), ttstr(TJS_W("Noto Sans SC"))),
+            registered.end());
+        check(fonts.GetBeingFont(TJS_W("Source Han Sans JP Heavy")), TJS_W("Source Han Sans JP Heavy"),
+            "TextHook font priority did not fall back when CJK font was unavailable");
+        textHookFontPriority = false;
 #endif
     } catch(const std::exception &error) {
         std::cerr << "FontSystem actual candidate selection failed: " << error.what() << '\n';

@@ -14,6 +14,7 @@ extern const ttstr &TVPGetDefaultFontName();
 extern bool TVPHasRegisteredFont(const ttstr &name);
 extern ttstr TVPFindRegisteredSongtiFont(const ttstr &requested);
 extern ttstr TVPLoadWebCjkFallbackFont();
+extern bool TVPWebTextHookFontPriority();
 #endif
 
 void FontSystem::InitFontNames() {
@@ -73,6 +74,14 @@ ttstr FontSystem::GetBeingFont(ttstr fonts) {
     } else {
         vfont = false;
     }
+
+#ifdef __EMSCRIPTEN__
+    if(TVPWebTextHookFontPriority()) {
+        const auto substitute = TVPLoadWebCjkFallbackFont();
+        if(!substitute.IsEmpty())
+            return vfont ? ttstr(TJS_W("@")) + substitute : substitute;
+    }
+#endif
 
     static bool force_default_font =
         IndividualConfigManager::GetInstance()->GetValue<bool>(
