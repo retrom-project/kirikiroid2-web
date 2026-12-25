@@ -14,8 +14,15 @@ struct TVPFontNamePathInfo {
     ttstr Path;
     std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> Getter;
     int Index{};
+#ifdef __EMSCRIPTEN__
+    bool CoversSimplifiedChinese = false;
+    bool IsInternalFallback = false;
+#endif
 };
 TVPFontNamePathInfo *TVPFindFont(const ttstr &name);
+#ifdef __EMSCRIPTEN__
+bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name);
+#endif
 
 //---------------------------------------------------------------------------
 // font enumeration and existence check

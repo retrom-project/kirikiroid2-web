@@ -24,6 +24,7 @@
 #ifdef __EMSCRIPTEN__
 #include "FontFileCandidates.h"
 #include "FontNameCandidates.h"
+#include "FontScCoverage.h"
 #include <memory>
 #endif
 
@@ -67,7 +68,11 @@ void TVPReleaseFontLibrary() {
 //---------------------------------------------------------------------------
 static int TVPInternalEnumFonts(
     FT_Byte *pBuf, int buflen, const ttstr &FontPath,
-    const std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> &getter) {
+    const std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> &getter,
+    bool isInternalFallback = false) {
+#ifndef __EMSCRIPTEN__
+    (void)isInternalFallback;
+#endif
     unsigned int faceCount = 0;
     FT_Face fontface;
     FT_Error error =
@@ -86,6 +91,10 @@ static int TVPInternalEnumFonts(
             }
         }
         if(FT_IS_SCALABLE(fontface)) {
+#ifdef __EMSCRIPTEN__
+            const bool coversSC =
+                FontScCoverage::faceCoversSimplifiedChinese(fontface);
+#endif
             FT_UInt namecount = FT_Get_Sfnt_Name_Count(fontface);
             int addCount = 0;
             for(FT_UInt j = 0; j < namecount; ++j) {
@@ -144,6 +153,8 @@ static int TVPInternalEnumFonts(
                 info.Path = FontPath;
 #ifdef __EMSCRIPTEN__
                 info.Index = i;
+                info.CoversSimplifiedChinese = coversSC;
+                info.IsInternalFallback = isInternalFallback;
 #else
                 info.Index = j;
 #endif
@@ -156,6 +167,10 @@ static int TVPInternalEnumFonts(
                 TVPFontNamePathInfo info;
                 info.Path = FontPath;
                 info.Index = i;
+#ifdef __EMSCRIPTEN__
+                info.CoversSimplifiedChinese = coversSC;
+                info.IsInternalFallback = isInternalFallback;
+#endif
                 info.Getter = getter;
                 TVPFontNames.Add(fontname, info);
             }
@@ -288,7 +303,8 @@ void TVPInitFontNames() {
                            sInternalFallbackFontData.getBytes(),
                            static_cast<tjs_uint>(
                                sInternalFallbackFontData.getSize()));
-                   }))
+                   },
+                   true))
                 break;
         }
     } while(false);
@@ -380,6 +396,12 @@ TVPFontNamePathInfo *TVPFindFont(const ttstr &fontname) {
 #ifdef __EMSCRIPTEN__
 bool TVPHasRegisteredFont(const ttstr &name) {
     return TVPFindFont(name) != nullptr;
+}
+
+bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name) {
+    TVPFontNamePathInfo *info = TVPFindFont(name);
+    return info != nullptr && !info->IsInternalFallback &&
+           info->CoversSimplifiedChinese;
 }
 
 ttstr TVPFindRegisteredSongtiFont(const ttstr &requested) {

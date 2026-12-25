@@ -14,9 +14,18 @@ void TVPGetAllFontList(std::vector<ttstr> &list) {
 static int fallbackLoads = 0;
 static bool fallbackAvailable = true;
 static bool textHookFontPriority = false;
+static std::vector<ttstr> scCoveredFonts = {ttstr(TJS_W("方正准圆_GBK"))};
 bool TVPWebTextHookFontPriority() { return textHookFontPriority; }
 bool TVPHasRegisteredFont(const ttstr &name) {
     return std::find(registered.begin(), registered.end(), name) != registered.end();
+}
+bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name) {
+    const ttstr base = (!name.IsEmpty() && name.c_str()[0] == TJS_W('@'))
+        ? ttstr(name.c_str() + 1)
+        : name;
+    if(base == defaultName) return false; // internal DroidSansFallback is excluded
+    return TVPHasRegisteredFont(base) &&
+        std::find(scCoveredFonts.begin(), scCoveredFonts.end(), base) != scCoveredFonts.end();
 }
 struct RegisteredFontFixture {
     struct Iterator {
@@ -39,6 +48,8 @@ ttstr TVPLoadWebCjkFallbackFont() {
     if(!fallbackAvailable) return {};
     const ttstr family(TJS_W("Noto Sans SC"));
     if(!TVPHasRegisteredFont(family)) registered.push_back(family);
+    if(std::find(scCoveredFonts.begin(), scCoveredFonts.end(), family) == scCoveredFonts.end())
+        scCoveredFonts.push_back(family);
     return family;
 }
 #endif
@@ -122,13 +133,41 @@ int main(int argc, char **argv) {
         check(fonts.GetBeingFont(TJS_W("unregistered family")), defaultName,
             "known-family normalization leaked into an unknown family");
         textHookFontPriority = true;
+        // Full-SC registered game font is preserved under font_priority=true.
+        check(fonts.GetBeingFont(TJS_W("方正准圆_GBK")), TJS_W("方正准圆_GBK"),
+            "TextHook font priority overrode a full-SC bundled game font");
+        check(fonts.GetBeingFont(TJS_W("@方正准圆_GBK")), TJS_W("@方正准圆_GBK"),
+            "TextHook font priority lost vertical marker on full-SC bundled game font");
+        check(fonts.GetBeingFont(TJS_W(",方正准圆_GBK")), TJS_W("方正准圆_GBK"),
+            "TextHook font priority overrode a forced full-SC bundled game font");
+        check(fonts.GetBeingFont(TJS_W("Source Han Sans JP Heavy,方正准圆_GBK")), TJS_W("方正准圆_GBK"),
+            "TextHook font priority failed to select full-SC candidate after JP-only candidate");
+        // JP-only, subsetted, internal fallback, and unregistered Windows names switch to Noto Sans SC.
         check(fonts.GetBeingFont(TJS_W("Source Han Sans JP Heavy")), TJS_W("Noto Sans SC"),
-            "TextHook font priority did not prioritize Web CJK font");
+            "TextHook font priority did not override JP-only font with Web CJK font");
         check(fonts.GetBeingFont(TJS_W("@Source Han Sans JP Heavy")), TJS_W("@Noto Sans SC"),
             "TextHook font priority lost vertical family marker");
+        check(fonts.GetBeingFont(TJS_W(",Source Han Sans JP Heavy")), TJS_W("Noto Sans SC"),
+            "TextHook font priority preserved forced JP-only font");
+        check(fonts.GetBeingFont(TJS_W(",unregistered family")), TJS_W("Noto Sans SC"),
+            "TextHook font priority preserved unregistered Windows font alias");
+        check(fonts.GetBeingFont(defaultName), TJS_W("Noto Sans SC"),
+            "TextHook font priority preserved internal DroidSansFallback instead of Noto Sans SC");
+        registered.emplace_back(TJS_W("SubsetSC"));
+        check(fonts.GetBeingFont(TJS_W("SubsetSC")), TJS_W("Noto Sans SC"),
+            "TextHook font priority failed to reject subsetted SC font");
+        // Registered Songti without SC coverage switches to Noto Sans SC; with SC coverage is preserved.
+        check(fonts.GetBeingFont(TJS_W("宋体")), TJS_W("Noto Sans SC"),
+            "TextHook font priority preserved Songti without SC coverage");
+        scCoveredFonts.emplace_back(TJS_W("宋体"));
+        check(fonts.GetBeingFont(TJS_W("sImSuN")), TJS_W("宋体"),
+            "TextHook font priority failed to preserve registered SC-capable Songti alias");
+        scCoveredFonts.pop_back();
         fallbackAvailable = false;
         registered.erase(std::remove(registered.begin(), registered.end(), ttstr(TJS_W("Noto Sans SC"))),
             registered.end());
+        scCoveredFonts.erase(std::remove(scCoveredFonts.begin(), scCoveredFonts.end(), ttstr(TJS_W("Noto Sans SC"))),
+            scCoveredFonts.end());
         check(fonts.GetBeingFont(TJS_W("Source Han Sans JP Heavy")), TJS_W("Source Han Sans JP Heavy"),
             "TextHook font priority did not fall back when CJK font was unavailable");
         textHookFontPriority = false;

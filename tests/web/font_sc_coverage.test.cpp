@@ -1,0 +1,752 @@
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_SFNT_NAMES_H
+#include FT_TRUETYPE_IDS_H
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "font_system_fixture.h"
+#include "cpp/core/visual/FontNameCandidates.h"
+#include "cpp/core/visual/FontScCoverage.h"
+
+namespace {
+
+void require(bool cond, const char *msg) {
+    if(!cond) throw std::runtime_error(msg);
+}
+
+void pushU16(std::vector<std::uint8_t> &buf, std::uint16_t v) {
+    buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>(v & 0xFF));
+}
+
+void pushI16(std::vector<std::uint8_t> &buf, std::int16_t v) {
+    pushU16(buf, static_cast<std::uint16_t>(v));
+}
+
+void pushU32(std::vector<std::uint8_t> &buf, std::uint32_t v) {
+    buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>(v & 0xFF));
+}
+
+void writeU32At(std::vector<std::uint8_t> &buf, std::size_t off, std::uint32_t v) {
+    buf[off + 0] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+    buf[off + 1] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
+    buf[off + 2] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+    buf[off + 3] = static_cast<std::uint8_t>(v & 0xFF);
+}
+
+std::uint32_t sfntChecksum(const std::vector<std::uint8_t> &data) {
+    std::uint32_t sum = 0;
+    const std::size_t padded = (data.size() + 3u) & ~std::size_t(3u);
+    for(std::size_t i = 0; i < padded; i += 4) {
+        std::uint32_t word = 0;
+        for(std::size_t j = 0; j < 4; ++j) {
+            const std::uint8_t b = (i + j < data.size()) ? data[i + j] : 0u;
+            word = (word << 8) | b;
+        }
+        sum += word;
+    }
+    return sum;
+}
+
+std::vector<std::uint8_t> buildSyntheticTtf(const std::string &familyName,
+                                            std::vector<std::uint16_t> cps) {
+    std::sort(cps.begin(), cps.end());
+    cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+    cps.erase(std::remove_if(cps.begin(), cps.end(),
+                             [](std::uint16_t cp) { return cp == 0 || cp == 0xFFFF; }),
+              cps.end());
+    const std::uint16_t numGlyphs = static_cast<std::uint16_t>(1 + cps.size());
+
+    // Build simple 4-point box glyphs for every glyph ID (space is empty).
+    std::vector<std::uint8_t> glyf;
+    std::vector<std::uint32_t> locaOffsets;
+    locaOffsets.reserve(numGlyphs + 1);
+    std::vector<std::uint8_t> hmtx;
+    auto appendGlyph = [&](bool empty, std::int16_t xMax, std::uint16_t adv, std::int16_t lsb) {
+        locaOffsets.push_back(static_cast<std::uint32_t>(glyf.size()));
+        pushU16(hmtx, adv);
+        pushI16(hmtx, lsb);
+        if(empty) return;
+        const std::int16_t xMin = 50, yMin = 0, yMax = 750;
+        pushI16(glyf, 1); // numberOfContours
+        pushI16(glyf, xMin);
+        pushI16(glyf, yMin);
+        pushI16(glyf, xMax);
+        pushI16(glyf, yMax);
+        pushU16(glyf, 3); // endPtsOfContours[0]
+        pushU16(glyf, 0); // instructionLength
+        for(int k = 0; k < 4; ++k) glyf.push_back(0x01); // on-curve, 16-bit deltas
+        pushI16(glyf, xMin);
+        pushI16(glyf, static_cast<std::int16_t>(xMax - xMin));
+        pushI16(glyf, 0);
+        pushI16(glyf, static_cast<std::int16_t>(-(xMax - xMin)));
+        pushI16(glyf, yMin);
+        pushI16(glyf, 0);
+        pushI16(glyf, static_cast<std::int16_t>(yMax - yMin));
+        pushI16(glyf, 0);
+        while(glyf.size() % 4 != 0) glyf.push_back(0);
+    };
+    appendGlyph(false, 450, 500, 50); // glyph 0: .notdef
+    for(std::uint16_t cp : cps) {
+        if(cp == 0x20) {
+            appendGlyph(true, 0, 300, 0);
+        } else if(cp <= 0x7E) {
+            appendGlyph(false, 510, 550, 40);
+        } else {
+            appendGlyph(false, 950, 1000, 50);
+        }
+    }
+    locaOffsets.push_back(static_cast<std::uint32_t>(glyf.size()));
+    if(glyf.empty()) glyf.resize(4, 0);
+
+    std::vector<std::uint8_t> loca;
+    for(std::uint32_t off : locaOffsets) pushU32(loca, off);
+
+    // Build format 4 cmap (Platform 3, Encoding 1).
+    struct Seg {
+        std::uint16_t start, end;
+        std::int16_t delta;
+    };
+    std::vector<Seg> segs;
+    for(std::size_t i = 0; i < cps.size();) {
+        const std::uint16_t start = cps[i];
+        const std::uint16_t firstGid = static_cast<std::uint16_t>(i + 1);
+        std::size_t j = i + 1;
+        while(j < cps.size() && cps[j] == static_cast<std::uint16_t>(cps[j - 1] + 1)) ++j;
+        const std::uint16_t end = cps[j - 1];
+        const std::int16_t delta = static_cast<std::int16_t>((firstGid - start) & 0xFFFF);
+        segs.push_back({start, end, delta});
+        i = j;
+    }
+    segs.push_back({0xFFFF, 0xFFFF, 1});
+    const std::uint16_t segCount = static_cast<std::uint16_t>(segs.size());
+    std::uint16_t maxPow2 = 1, entrySelector = 0;
+    while(maxPow2 * 2 <= segCount) { maxPow2 *= 2; ++entrySelector; }
+    const std::uint16_t searchRange = static_cast<std::uint16_t>(maxPow2 * 2);
+    const std::uint16_t segCountX2 = static_cast<std::uint16_t>(segCount * 2);
+    const std::uint16_t rangeShift = static_cast<std::uint16_t>(segCountX2 - searchRange);
+    const std::uint16_t subLen = static_cast<std::uint16_t>(16 + 8 * segCount);
+
+    std::vector<std::uint8_t> cmap;
+    pushU16(cmap, 0); // version
+    pushU16(cmap, 1); // numTables
+    pushU16(cmap, 3); // platformID = Windows
+    pushU16(cmap, 1); // encodingID = Unicode BMP
+    pushU32(cmap, 12); // offset
+    pushU16(cmap, 4); // format 4
+    pushU16(cmap, subLen);
+    pushU16(cmap, 0); // language
+    pushU16(cmap, segCountX2);
+    pushU16(cmap, searchRange);
+    pushU16(cmap, entrySelector);
+    pushU16(cmap, rangeShift);
+    for(const auto &s : segs) pushU16(cmap, s.end);
+    pushU16(cmap, 0); // reservedPad
+    for(const auto &s : segs) pushU16(cmap, s.start);
+    for(const auto &s : segs) pushI16(cmap, s.delta);
+    for(std::size_t k = 0; k < segs.size(); ++k) pushU16(cmap, 0);
+
+    // Build name table (Platform 3, Encoding 1, Lang 0x0409, Name IDs 1,2,4,6).
+    auto encodeUtf16Be = [](const std::string &s) {
+        std::vector<std::uint8_t> out;
+        for(unsigned char ch : s) {
+            out.push_back(0);
+            out.push_back(ch);
+        }
+        return out;
+    };
+    const std::pair<std::uint16_t, std::string> nameEntries[] = {
+        {1, familyName}, {2, "Regular"}, {4, familyName}, {6, familyName},
+    };
+    std::vector<std::uint8_t> nameTable;
+    std::vector<std::uint8_t> strStorage;
+    pushU16(nameTable, 0);
+    pushU16(nameTable, 4);
+    pushU16(nameTable, static_cast<std::uint16_t>(6 + 4 * 12));
+    for(const auto &e : nameEntries) {
+        const auto bytes = encodeUtf16Be(e.second);
+        pushU16(nameTable, 3); // Windows
+        pushU16(nameTable, 1); // Unicode BMP
+        pushU16(nameTable, 0x0409); // en-US
+        pushU16(nameTable, e.first);
+        pushU16(nameTable, static_cast<std::uint16_t>(bytes.size()));
+        pushU16(nameTable, static_cast<std::uint16_t>(strStorage.size()));
+        strStorage.insert(strStorage.end(), bytes.begin(), bytes.end());
+    }
+    nameTable.insert(nameTable.end(), strStorage.begin(), strStorage.end());
+
+    // Build head (54B), hhea (36B), maxp (32B), OS/2 (86B), post (32B).
+    std::vector<std::uint8_t> head;
+    pushU32(head, 0x00010000);
+    pushU32(head, 0x00010000);
+    pushU32(head, 0); // checkSumAdjustment
+    pushU32(head, 0x5F0F3CF5);
+    pushU16(head, 0x0003);
+    pushU16(head, 1000); // unitsPerEm
+    for(int k = 0; k < 4; ++k) pushU32(head, 0); // created, modified
+    pushI16(head, 0); pushI16(head, -200); pushI16(head, 1000); pushI16(head, 800);
+    pushU16(head, 0); // macStyle
+    pushU16(head, 8); // lowestRecPPEM
+    pushI16(head, 2); // fontDirectionHint
+    pushI16(head, 1); // indexToLocFormat = long
+    pushI16(head, 0); // glyphDataFormat
+
+    std::vector<std::uint8_t> hhea;
+    pushU32(hhea, 0x00010000);
+    pushI16(hhea, 800); pushI16(hhea, -200); pushI16(hhea, 0);
+    pushU16(hhea, 1000);
+    pushI16(hhea, 0); pushI16(hhea, 0); pushI16(hhea, 950);
+    pushI16(hhea, 1); pushI16(hhea, 0); pushI16(hhea, 0);
+    for(int k = 0; k < 4; ++k) pushI16(hhea, 0);
+    pushI16(hhea, 0);
+    pushU16(hhea, numGlyphs);
+
+    std::vector<std::uint8_t> maxp;
+    pushU32(maxp, 0x00010000);
+    pushU16(maxp, numGlyphs);
+    pushU16(maxp, 4); pushU16(maxp, 1); pushU16(maxp, 0); pushU16(maxp, 0);
+    pushU16(maxp, 2);
+    for(int k = 0; k < 8; ++k) pushU16(maxp, 0);
+
+    std::vector<std::uint8_t> os2;
+    pushU16(os2, 1); // version 1
+    pushI16(os2, 1000);
+    pushU16(os2, 400); pushU16(os2, 5); pushU16(os2, 0);
+    pushI16(os2, 650); pushI16(os2, 600); pushI16(os2, 0); pushI16(os2, 75);
+    pushI16(os2, 650); pushI16(os2, 600); pushI16(os2, 0); pushI16(os2, 350);
+    pushI16(os2, 50); pushI16(os2, 300); pushI16(os2, 0);
+    for(int k = 0; k < 10; ++k) os2.push_back(0);
+    pushU32(os2, 0); pushU32(os2, 1u << 27); pushU32(os2, 0); pushU32(os2, 0);
+    os2.push_back('R'); os2.push_back('T'); os2.push_back('R'); os2.push_back('M');
+    pushU16(os2, 0x0040);
+    pushU16(os2, cps.empty() ? 0x20 : cps.front());
+    pushU16(os2, cps.empty() ? 0x20 : cps.back());
+    pushI16(os2, 800); pushI16(os2, -200); pushI16(os2, 0);
+    pushU16(os2, 800); pushU16(os2, 200);
+    pushU32(os2, 0x00040001u); pushU32(os2, 0);
+
+    std::vector<std::uint8_t> post;
+    pushU32(post, 0x00030000);
+    for(int k = 0; k < 7; ++k) pushU32(post, 0);
+
+    std::map<std::string, std::vector<std::uint8_t>> tables;
+    tables["OS/2"] = std::move(os2);
+    tables["cmap"] = std::move(cmap);
+    tables["glyf"] = std::move(glyf);
+    tables["head"] = std::move(head);
+    tables["hhea"] = std::move(hhea);
+    tables["hmtx"] = std::move(hmtx);
+    tables["loca"] = std::move(loca);
+    tables["maxp"] = std::move(maxp);
+    tables["name"] = std::move(nameTable);
+    tables["post"] = std::move(post);
+
+    const std::uint16_t numTables = static_cast<std::uint16_t>(tables.size());
+    std::uint16_t tPow = 1, tSel = 0;
+    while(tPow * 2 <= numTables) { tPow *= 2; ++tSel; }
+    std::vector<std::uint8_t> out;
+    pushU32(out, 0x00010000);
+    pushU16(out, numTables);
+    pushU16(out, static_cast<std::uint16_t>(tPow * 16));
+    pushU16(out, tSel);
+    pushU16(out, static_cast<std::uint16_t>(numTables * 16 - tPow * 16));
+
+    std::uint32_t dataOffset = static_cast<std::uint32_t>(12 + 16 * numTables);
+    std::size_t headOffset = 0;
+    for(const auto &kv : tables) {
+        for(int k = 0; k < 4; ++k) out.push_back(static_cast<std::uint8_t>(kv.first[k]));
+        pushU32(out, sfntChecksum(kv.second));
+        pushU32(out, dataOffset);
+        pushU32(out, static_cast<std::uint32_t>(kv.second.size()));
+        if(kv.first == "head") headOffset = dataOffset;
+        dataOffset += static_cast<std::uint32_t>((kv.second.size() + 3u) & ~std::size_t(3u));
+    }
+    for(const auto &kv : tables) {
+        out.insert(out.end(), kv.second.begin(), kv.second.end());
+        while(out.size() % 4 != 0) out.push_back(0);
+    }
+    const std::uint32_t adjust = 0xB1B0AFBAu - sfntChecksum(out);
+    writeU32At(out, headOffset + 8, adjust);
+    return out;
+}
+
+std::vector<std::uint8_t> buildSyntheticTtc(
+    const std::vector<std::vector<std::uint8_t>> &fonts) {
+    std::vector<std::uint8_t> out;
+    out.push_back('t'); out.push_back('t'); out.push_back('c'); out.push_back('f');
+    pushU32(out, 0x00010000);
+    pushU32(out, static_cast<std::uint32_t>(fonts.size()));
+    std::uint32_t cursor = static_cast<std::uint32_t>(12 + 4 * fonts.size());
+    std::vector<std::uint32_t> bases;
+    for(const auto &f : fonts) {
+        bases.push_back(cursor);
+        pushU32(out, cursor);
+        cursor += static_cast<std::uint32_t>((f.size() + 3u) & ~std::size_t(3u));
+    }
+    for(std::size_t fi = 0; fi < fonts.size(); ++fi) {
+        std::vector<std::uint8_t> copy = fonts[fi];
+        const std::uint16_t numTables = static_cast<std::uint16_t>(
+            (copy[4] << 8) | copy[5]);
+        for(std::uint16_t t = 0; t < numTables; ++t) {
+            const std::size_t rec = 12 + t * 16;
+            const std::uint32_t oldOff =
+                (static_cast<std::uint32_t>(copy[rec + 8]) << 24) |
+                (static_cast<std::uint32_t>(copy[rec + 9]) << 16) |
+                (static_cast<std::uint32_t>(copy[rec + 10]) << 8) |
+                static_cast<std::uint32_t>(copy[rec + 11]);
+            writeU32At(copy, rec + 8, oldOff + bases[fi]);
+        }
+        out.insert(out.end(), copy.begin(), copy.end());
+        while(out.size() % 4 != 0) out.push_back(0);
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> readBinaryFile(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    require(in.good(), "failed to read real font file");
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), {});
+}
+
+std::vector<std::uint16_t> decodeUtf8ToBmp(const char *utf8) {
+    std::vector<std::uint16_t> out;
+    const auto *p = reinterpret_cast<const std::uint8_t *>(utf8);
+    while(*p) {
+        std::uint32_t cp = 0;
+        if((*p & 0x80u) == 0) {
+            cp = *p++;
+        } else if((*p & 0xE0u) == 0xC0u) {
+            cp = ((*p & 0x1Fu) << 6) | (p[1] & 0x3Fu);
+            p += 2;
+        } else if((*p & 0xF0u) == 0xE0u) {
+            cp = ((*p & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+            p += 3;
+        } else {
+            throw std::runtime_error("unexpected non-BMP char in test string");
+        }
+        out.push_back(static_cast<std::uint16_t>(cp));
+    }
+    return out;
+}
+
+} // namespace
+
+// Production-seam fixture: exercises real FreeType + FontScCoverage +
+// FontImpl registration/caching + FontSystem::GetBeingFont +
+// FreeTypeFontRasterizer::ApplyFallbackFace + TVPGetPrerenderedMappedFont.
+struct tTJSBinaryStream {};
+struct TVPFontNamePathInfo {
+    ttstr Path;
+    std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> Getter;
+    int Index{};
+    bool CoversSimplifiedChinese = false;
+    bool IsInternalFallback = false;
+    std::shared_ptr<std::vector<std::uint8_t>> Bytes;
+};
+
+struct RegisteredFontMap {
+    std::map<ttstr, TVPFontNamePathInfo> entries;
+    void Add(const ttstr &k, const TVPFontNamePathInfo &v) { entries[k] = v; }
+    TVPFontNamePathInfo *Find(const ttstr &k) {
+        auto it = entries.find(k);
+        return it == entries.end() ? nullptr : &it->second;
+    }
+    struct Iterator {
+        std::map<ttstr, TVPFontNamePathInfo>::iterator it, end;
+        bool IsNull() const { return it == end; }
+        const ttstr &GetKey() const { return it->first; }
+        Iterator &operator++() { ++it; return *this; }
+    };
+    Iterator GetFirst() { return {entries.begin(), entries.end()}; }
+};
+
+static FT_Library gFT = nullptr;
+static RegisteredFontMap TVPFontNames;
+static ttstr gDefaultFontName;
+static bool gFontPriority = false;
+static int gProbeCount = 0;
+static std::vector<std::uint8_t> gNotoBytes;
+static bool gNotoLoaded = false;
+
+const ttstr &TVPGetDefaultFontName() { return gDefaultFontName; }
+void TVPGetAllFontList(std::vector<ttstr> &list) {
+    for(auto &kv : TVPFontNames.entries) list.push_back(kv.first);
+}
+bool TVPWebTextHookFontPriority() { return gFontPriority; }
+
+TVPFontNamePathInfo *TVPFindFont(const ttstr &fontname) {
+    TVPFontNamePathInfo *info = nullptr;
+    if(!fontname.IsEmpty() && fontname.c_str()[0] == TJS_W('@')) {
+        info = TVPFontNames.Find(ttstr(fontname.c_str() + 1));
+    }
+    if(!info) info = TVPFontNames.Find(fontname);
+    return info;
+}
+
+bool TVPHasRegisteredFont(const ttstr &name) {
+    return TVPFindFont(name) != nullptr;
+}
+
+#include "production-font-impl-sc.h"
+
+static int registerFontBytes(const std::vector<std::uint8_t> &bytes,
+                             const ttstr &path,
+                             bool isInternalFallback = false) {
+    auto shared = std::make_shared<std::vector<std::uint8_t>>(bytes);
+    FT_Face face = nullptr;
+    if(FT_New_Memory_Face(gFT, shared->data(), static_cast<FT_Long>(shared->size()), 0, &face)) {
+        return 0;
+    }
+    int nFaces = static_cast<int>(face->num_faces);
+    int added = 0;
+    for(int i = 0; i < nFaces; ++i) {
+        if(i > 0) {
+            if(FT_New_Memory_Face(gFT, shared->data(), static_cast<FT_Long>(shared->size()), i, &face)) {
+                continue;
+            }
+        }
+        if(FT_IS_SCALABLE(face)) {
+            ++gProbeCount;
+            const bool coversSC = FontScCoverage::faceCoversSimplifiedChinese(face);
+            const FT_UInt nameCount = FT_Get_Sfnt_Name_Count(face);
+            for(FT_UInt j = 0; j < nameCount; ++j) {
+                FT_SfntName name{};
+                if(FT_Get_Sfnt_Name(face, j, &name)) continue;
+                if(name.name_id != TT_NAME_ID_FONT_FAMILY &&
+                   name.name_id != TT_NAME_ID_FULL_NAME) continue;
+                if(name.platform_id != TT_PLATFORM_MICROSOFT) continue;
+                if(name.encoding_id != TT_MS_ID_UNICODE_CS) continue;
+                std::u16string u16;
+                const int len = name.string_len / 2;
+                u16.resize(len);
+                for(int k = 0; k < len; ++k) {
+                    u16[k] = static_cast<char16_t>((name.string[k * 2] << 8) | name.string[k * 2 + 1]);
+                }
+                TVPFontNamePathInfo info;
+                info.Path = path;
+                info.Index = i;
+                info.CoversSimplifiedChinese = coversSC;
+                info.IsInternalFallback = isInternalFallback;
+                info.Bytes = shared;
+                TVPFontNames.Add(ttstr(u16), info);
+            }
+            if(face->family_name) {
+                TVPFontNamePathInfo info;
+                info.Path = path;
+                info.Index = i;
+                info.CoversSimplifiedChinese = coversSC;
+                info.IsInternalFallback = isInternalFallback;
+                info.Bytes = shared;
+                TVPFontNames.Add(ttstr(face->family_name), info);
+            }
+            ++added;
+        }
+        FT_Done_Face(face);
+    }
+    return added;
+}
+
+ttstr TVPLoadWebCjkFallbackFont() {
+    const ttstr family(TJS_W("Noto Sans SC"));
+    if(TVPHasRegisteredFont(family)) return family;
+    if(gNotoLoaded) return {};
+    gNotoLoaded = true;
+    if(!gNotoBytes.empty()) {
+        registerFontBytes(gNotoBytes, ttstr(TJS_W("NotoSansSC-Regular.otf")), false);
+    }
+    return TVPHasRegisteredFont(family) ? family : ttstr();
+}
+
+#include "cpp/core/visual/FontSystem.cpp"
+#include "production-prerendered-seam.h"
+#include "production-rasterizer-fallback-seam.h"
+
+struct OpenFaceHandle {
+    FT_Face face = nullptr;
+    std::shared_ptr<std::vector<std::uint8_t>> bytes;
+    ttstr name;
+    ~OpenFaceHandle() {
+        if(face) FT_Done_Face(face);
+    }
+};
+
+static std::unique_ptr<OpenFaceHandle> openRegisteredFace(const ttstr &requested) {
+    TVPFontNamePathInfo *info = TVPFindFont(requested);
+    require(info != nullptr && info->Bytes != nullptr, "registered font face not found");
+    auto handle = std::make_unique<OpenFaceHandle>();
+    handle->bytes = info->Bytes;
+    handle->name = requested;
+    require(FT_New_Memory_Face(gFT, info->Bytes->data(),
+                               static_cast<FT_Long>(info->Bytes->size()),
+                               info->Index, &handle->face) == 0,
+            "FT_New_Memory_Face failed for registered font");
+    require(FT_Set_Pixel_Sizes(handle->face, 0, 24) == 0, "FT_Set_Pixel_Sizes failed");
+    return handle;
+}
+
+static bool resolveGlyphWithFallback(FT_Face primary, FT_Face fallback, std::uint32_t cp,
+                                     bool &usedFallback) {
+    usedFallback = false;
+    FT_UInt gid = FT_Get_Char_Index(primary, static_cast<FT_ULong>(cp));
+    if(gid != 0) {
+        return FT_Load_Glyph(primary, gid, FT_LOAD_DEFAULT) == 0;
+    }
+    if(fallback) {
+        gid = FT_Get_Char_Index(fallback, static_cast<FT_ULong>(cp));
+        if(gid != 0) {
+            usedFallback = true;
+            return FT_Load_Glyph(fallback, gid, FT_LOAD_DEFAULT) == 0;
+        }
+    }
+    return false;
+}
+
+int main(int argc, char **argv) {
+    try {
+        require(argc >= 3, "expected NotoSansSC-Regular.otf and DroidSansFallback.ttf paths");
+        require(FT_Init_FreeType(&gFT) == 0, "FT_Init_FreeType failed");
+
+        gNotoBytes = readBinaryFile(argv[1]);
+        const auto droidBytes = readBinaryFile(argv[2]);
+
+        // 1. Register internal fallback DroidSansFallback.ttf (excluded from game-bundled SC).
+        require(registerFontBytes(droidBytes, ttstr(TJS_W("DroidSansFallback.ttf")), true) > 0,
+                "failed to register internal DroidSansFallback");
+        gDefaultFontName = ttstr(TJS_W("Droid Sans Fallback"));
+
+        // 2. Build synthetic fonts:
+        //    (a) GameFullSC: all 24 probe chars + all 5 anomaly strings (deliberately omitting U+3400 rare glyph).
+        //    (b) GameSubsetSC: 20 common SC probe chars + 鱼烧 + 骤, missing 鲷/邋/遢.
+        //    (c) GameMissingOneSC: 23 probe chars, missing only 骤 (U+9AA4).
+        //    (d) GameJPOnly: ASCII + Hiragana/Katakana + JP kanji only.
+        //    (e) DualTTC: face 0 = JP-only ("DualTTC JP"), face 1 = full-SC ("DualTTC SC").
+        const char *anomalyStrings[] = {
+            "鲷鱼烧",
+            "邋遢",
+            "【Retrom外置简中】ONScripter-Yuri",
+            "『你从以前起就有一位未婚妻。』",
+            "「…欢迎光临星象馆」",
+        };
+        std::vector<std::uint16_t> fullScCps;
+        for(std::uint32_t cp : FontScCoverage::kScCoverageProbe) {
+            fullScCps.push_back(static_cast<std::uint16_t>(cp));
+        }
+        for(const char *s : anomalyStrings) {
+            auto decoded = decodeUtf8ToBmp(s);
+            fullScCps.insert(fullScCps.end(), decoded.begin(), decoded.end());
+        }
+        const auto fullScTtf = buildSyntheticTtf("GameFullSC", fullScCps);
+
+        std::vector<std::uint16_t> subsetScCps;
+        for(std::size_t i = 0; i < 20; ++i) {
+            subsetScCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
+        }
+        subsetScCps.push_back(0x9AA4); // 骤
+        for(std::uint16_t cp : decodeUtf8ToBmp("鱼烧你从以前起就有一位未婚妻。")) {
+            subsetScCps.push_back(cp);
+        }
+        const auto subsetScTtf = buildSyntheticTtf("GameSubsetSC", subsetScCps);
+
+        std::vector<std::uint16_t> missingOneCps;
+        for(std::size_t i = 0; i < 23; ++i) {
+            missingOneCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
+        }
+        const auto missingOneTtf = buildSyntheticTtf("GameMissingOneSC", missingOneCps);
+
+        std::vector<std::uint16_t> jpOnlyCps;
+        for(std::uint16_t cp = 0x20; cp <= 0x7E; ++cp) jpOnlyCps.push_back(cp);
+        for(std::uint16_t cp : decodeUtf8ToBmp("日本語テストひらがなカタカナ未婚妻")) {
+            jpOnlyCps.push_back(cp);
+        }
+        const auto jpOnlyTtf = buildSyntheticTtf("GameJPOnly", jpOnlyCps);
+
+        const auto dualTtc = buildSyntheticTtc({
+            buildSyntheticTtf("DualTTC JP", jpOnlyCps),
+            buildSyntheticTtf("DualTTC SC", fullScCps),
+        });
+
+        require(registerFontBytes(fullScTtf, ttstr(TJS_W("fonts/GameFullSC.ttf"))) > 0, "GameFullSC reg failed");
+        require(registerFontBytes(subsetScTtf, ttstr(TJS_W("fonts/GameSubsetSC.ttf"))) > 0, "GameSubsetSC reg failed");
+        require(registerFontBytes(missingOneTtf, ttstr(TJS_W("fonts/GameMissingOneSC.ttf"))) > 0, "GameMissingOneSC reg failed");
+        require(registerFontBytes(jpOnlyTtf, ttstr(TJS_W("fonts/GameJPOnly.ttf"))) > 0, "GameJPOnly reg failed");
+        require(registerFontBytes(dualTtc, ttstr(TJS_W("fonts/DualTTC.ttc"))) == 2, "DualTTC reg failed");
+
+        // Direct FreeType coverage checks on real NotoSansSC and optional DejaVuSans.
+        {
+            FT_Face notoFace = nullptr;
+            require(FT_New_Memory_Face(gFT, gNotoBytes.data(), static_cast<FT_Long>(gNotoBytes.size()), 0, &notoFace) == 0,
+                    "NotoSansSC open failed");
+            require(FontScCoverage::faceCoversSimplifiedChinese(notoFace),
+                    "real NotoSansSC-Regular.otf failed SC coverage probe");
+            FT_Done_Face(notoFace);
+        }
+        if(argc >= 4 && *argv[3] && std::filesystem::exists(argv[3])) {
+            const auto latinBytes = readBinaryFile(argv[3]);
+            FT_Face latinFace = nullptr;
+            require(FT_New_Memory_Face(gFT, latinBytes.data(), static_cast<FT_Long>(latinBytes.size()), 0, &latinFace) == 0,
+                    "DejaVuSans open failed");
+            require(!FontScCoverage::faceCoversSimplifiedChinese(latinFace),
+                    "Latin-only DejaVuSans unexpectedly passed SC coverage probe");
+            FT_Done_Face(latinFace);
+        }
+
+        // Verify cached coverage decisions (no additional probes after registration).
+        const int probesAfterRegistration = gProbeCount;
+        require(TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameFullSC"))),
+                "GameFullSC should be cached as SC-covered");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameSubsetSC"))),
+                "GameSubsetSC missing 鲷/邋/遢 must be rejected");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameMissingOneSC"))),
+                "GameMissingOneSC missing 骤 must be rejected");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameJPOnly"))),
+                "GameJPOnly must be rejected");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("DualTTC JP"))),
+                "DualTTC face 0 (JP) must be rejected");
+        require(TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("DualTTC SC"))),
+                "DualTTC face 1 (SC) must be accepted");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("Droid Sans Fallback"))),
+                "internal DroidSansFallback must not be treated as game-bundled SC");
+        require(gProbeCount == probesAfterRegistration, "SC coverage probe was not cached per face");
+
+        FontSystem fonts;
+
+        // (a) Under font_priority=true, full-SC bundled game fonts are preserved.
+        gFontPriority = true;
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameFullSC"))) == ttstr(TJS_W("GameFullSC")),
+                "full-SC game font was not preserved under font_priority=true");
+        require(fonts.GetBeingFont(ttstr(TJS_W("@GameFullSC"))) == ttstr(TJS_W("@GameFullSC")),
+                "vertical full-SC game font was not preserved under font_priority=true");
+        require(fonts.GetBeingFont(ttstr(TJS_W("DualTTC SC"))) == ttstr(TJS_W("DualTTC SC")),
+                "TTC full-SC face was not preserved under font_priority=true");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC,GameFullSC"))) == ttstr(TJS_W("GameFullSC")),
+                "candidate list did not skip subsetted font in favor of full-SC font");
+
+        // (b) Subsetted SC font (missing 鲷/邋/遢 or missing 骤) is rejected -> Noto Sans SC.
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))) == ttstr(TJS_W("Noto Sans SC")),
+                "subsetted SC font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameMissingOneSC"))) == ttstr(TJS_W("Noto Sans SC")),
+                "subsetted SC font missing 骤 was not switched to Noto Sans SC");
+
+        // (c) JP/Latin-only font, TTC JP face, unregistered Windows alias, internal fallback -> Noto Sans SC.
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))) == ttstr(TJS_W("Noto Sans SC")),
+                "JP-only font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("DualTTC JP"))) == ttstr(TJS_W("Noto Sans SC")),
+                "TTC JP face was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("ＭＳ ゴシック"))) == ttstr(TJS_W("Noto Sans SC")),
+                "Windows alias was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W(",ＭＳ ゴシック"))) == ttstr(TJS_W("Noto Sans SC")),
+                "forced Windows alias was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("Droid Sans Fallback"))) == ttstr(TJS_W("Noto Sans SC")),
+                "internal DroidSansFallback was not switched to Noto Sans SC");
+
+        // (d) Pre-rendered bitmap fonts (.tft) MUST NEVER be used when font_priority=true.
+        tTVPPrerenderedFont fakePrerendered;
+        tTVPFont mappedFont{24, 0, 0, ttstr(TJS_W("GameFullSC"))};
+        TVPPrerenderedFontMapVector.push_back({mappedFont, &fakePrerendered});
+        gFontPriority = true;
+        require(TVPGetPrerenderedMappedFont(mappedFont) == nullptr,
+                "pre-rendered .tft font was not bypassed under font_priority=true");
+        gFontPriority = false;
+        tTVPPrerenderedFont *restored = TVPGetPrerenderedMappedFont(mappedFont);
+        require(restored == &fakePrerendered,
+                "pre-rendered .tft font stopped working when font_priority=false");
+        restored->Release();
+        TVPPrerenderedFontMapVector.clear();
+
+        // (e) Under font_priority=true, verify fallback selection + anomaly strings render non-zero glyphs without tofu.
+        gFontPriority = true;
+        auto gameFullFace = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameFullSC"))));
+        auto notoFace = openRegisteredFace(TVPLoadWebCjkFallbackFont());
+        auto switchedFromSubset = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))));
+        auto switchedFromJp = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))));
+        auto ttcScFace = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("DualTTC SC"))));
+        require(switchedFromSubset->name == ttstr(TJS_W("Noto Sans SC")), "subset switch face mismatch");
+        require(switchedFromJp->name == ttstr(TJS_W("Noto Sans SC")), "jp switch face mismatch");
+        require(ttcScFace->face->face_index == 1, "TTC face index 1 was not opened");
+
+        for(const char *s : anomalyStrings) {
+            for(std::uint16_t cp : decodeUtf8ToBmp(s)) {
+                bool usedFb = false;
+                require(resolveGlyphWithFallback(gameFullFace->face, notoFace->face, cp, usedFb) && !usedFb,
+                        "full-SC game font failed to resolve anomaly glyph natively");
+                require(resolveGlyphWithFallback(switchedFromSubset->face, nullptr, cp, usedFb),
+                        "switched Noto Sans SC (from subset) failed to resolve anomaly glyph");
+                require(resolveGlyphWithFallback(switchedFromJp->face, nullptr, cp, usedFb),
+                        "switched Noto Sans SC (from JP) failed to resolve anomaly glyph");
+                require(resolveGlyphWithFallback(ttcScFace->face, notoFace->face, cp, usedFb) && !usedFb,
+                        "TTC full-SC face failed to resolve anomaly glyph");
+            }
+        }
+        // Rare glyph omitted from GameFullSC (U+9F99 '龙') falls back cleanly to Noto Sans SC!
+        {
+            bool usedFb = false;
+            require(resolveGlyphWithFallback(gameFullFace->face, notoFace->face, 0x9F99u, usedFb) && usedFb,
+                    "rare glyph missing from full-SC game font did not fall back to Noto Sans SC");
+        }
+
+        // Verify production FreeTypeFontRasterizer::ApplyFallbackFace() selects
+        // Noto Sans SC when font_priority=true, drops redundant fallback when
+        // primary is already Noto Sans SC / @Noto Sans SC, and uses default when
+        // font_priority=false.
+        {
+            FreeTypeFontRasterizerFallbackHarness harness;
+            harness.CurrentFont.Height = -24;
+            harness.CurrentFont.Flags = 0;
+
+            tFreeTypeFace gameFace(ttstr(TJS_W("GameFullSC")), 0);
+            tFreeTypeFace vNotoFace(ttstr(TJS_W("@Noto Sans SC")), 0);
+            harness.Face = &gameFace;
+
+            gFontPriority = false;
+            harness.ApplyFallbackFace();
+            require(harness.FaceFallback != nullptr &&
+                        harness.FaceFallback->GetFontName() == ttstr(TJS_W("Droid Sans Fallback")),
+                    "ApplyFallbackFace did not use default font when font_priority=false");
+
+            gFontPriority = true;
+            harness.ApplyFallbackFace();
+            require(harness.FaceFallback != nullptr &&
+                        harness.FaceFallback->GetFontName() == ttstr(TJS_W("Noto Sans SC")),
+                    "ApplyFallbackFace did not switch fallback to Noto Sans SC under font_priority=true");
+
+            harness.Face = &vNotoFace;
+            harness.ApplyFallbackFace();
+            require(harness.FaceFallback == nullptr,
+                    "ApplyFallbackFace kept redundant Noto Sans SC fallback for @Noto Sans SC primary");
+        }
+
+        // Verify normal behavior is preserved when font_priority=false.
+        gFontPriority = false;
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))) == ttstr(TJS_W("GameSubsetSC")),
+                "subsetted font was not preserved when font_priority=false");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))) == ttstr(TJS_W("GameJPOnly")),
+                "JP-only font was not preserved when font_priority=false");
+
+        gameFullFace.reset();
+        notoFace.reset();
+        switchedFromSubset.reset();
+        switchedFromJp.reset();
+        ttcScFace.reset();
+        FT_Done_FreeType(gFT);
+        std::cout << "Web SC font coverage probe, caching, prerendered bypass, and fallback tests passed\n";
+        return 0;
+    } catch(const std::exception &error) {
+        std::cerr << "font_sc_coverage test failed: " << error.what() << '\n';
+        return 1;
+    }
+}
