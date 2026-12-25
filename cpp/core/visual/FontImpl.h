@@ -16,11 +16,13 @@ struct TVPFontNamePathInfo {
     int Index{};
 #ifdef __EMSCRIPTEN__
     bool CoversSimplifiedChinese = false;
+    int ScCoverageScore = 0;
     bool IsInternalFallback = false;
 #endif
 };
 TVPFontNamePathInfo *TVPFindFont(const ttstr &name);
 #ifdef __EMSCRIPTEN__
+int TVPRegisteredFontSimplifiedChineseScore(const ttstr &name);
 bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name);
 #endif
 

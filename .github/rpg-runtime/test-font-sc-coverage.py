@@ -41,7 +41,11 @@ with tempfile.TemporaryDirectory(dir=scratch_root) as directory:
     (scratch / "ConfigManager").mkdir()
     (scratch / "ConfigManager/IndividualConfigManager.h").touch()
     (scratch / "production-font-impl-sc.h").write_text(
-        function(font_impl, "bool TVPRegisteredFontCoversSimplifiedChinese(")
+        function(font_impl, "static void TVPRegisterFontFace(")
+        + "\n"
+        + function(font_impl, "int TVPRegisteredFontSimplifiedChineseScore(")
+        + "\n"
+        + function(font_impl, "bool TVPRegisteredFontCoversSimplifiedChinese(")
         + "\n"
         + function(font_impl, "ttstr TVPFindRegisteredSongtiFont(")
         + "\n",

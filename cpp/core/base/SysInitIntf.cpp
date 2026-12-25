@@ -18,6 +18,9 @@
 #include "SysInitIntf.h"
 #include "ScriptMgnIntf.h"
 #include "tvpgl.h"
+#ifdef __EMSCRIPTEN__
+#include "../environ/web/HostTextHook.h"
+#endif
 
 //---------------------------------------------------------------------------
 // global data
@@ -48,6 +51,10 @@ void TVPSystemInit() {
     TVPBeforeSystemInit();
 
     TVPInitScriptEngine();
+
+#ifdef __EMSCRIPTEN__
+    TVPWebEnsureTextHookLoaded();
+#endif
 
     TVPInitTVPGL();
     //	TVPGL_C_Init();

@@ -46,6 +46,8 @@ def main() -> int:
     if manifest != expected:
         raise SystemExit("RPG_RUNTIME_FORK_MANIFEST_INVALID")
     require("CMakeLists.txt", (
+        "_krkr2_host_text_hook_abi",
+        "_krkr2_host_text_hook_reload",
         "_krkr2_host_load_bookmark_is_ready",
         "_krkr2_host_cancel_bookmark_load",
         "_krkr2_host_observe_game_saves",
@@ -54,7 +56,48 @@ def main() -> int:
         "_krkr2_host_bookmark_is_ready", "_krkr2_host_save_bookmark",
         "_krkr2_host_load_bookmark", "_krkr2_host_load_bookmark_state",
     ))
-    require("cpp/core/environ/CMakeLists.txt", ("web/HostBookmarkBridge.cpp",))
+    require("cpp/core/environ/CMakeLists.txt", (
+        "web/HostBookmarkBridge.cpp",
+        "web/HostTextHook.cpp",
+    ))
+    require("cpp/core/environ/web/HostTextHook.h", (
+        "!by_id_.empty()",
+        "std::string *error = nullptr",
+        "std::string_view script_path = {}",
+        "TVPWebEnsureTextHookLoaded",
+        "krkr2_host_text_hook_reload",
+    ))
+    require("cpp/core/environ/web/HostTextHook.cpp", (
+        "IsValidUtf8",
+        "RTXTTHK1 has invalid magic",
+        "RTXTTHK1 unsupported version",
+        "is invalid UTF-8",
+        "[object ArrayBuffer]",
+        "krkr2_host_text_hook_reload",
+        "krkr2_web_text_hook_report_fatal",
+        "TVPThrowExceptionMessage",
+        "RewriteKagTagBody",
+        "BuildScriptPathCandidates",
+        "TVPGetPlacedPath",
+    ))
+    require("cpp/core/base/SysInitIntf.cpp", ("TVPWebEnsureTextHookLoaded",))
+    require("platforms/web/main.cpp", ("krkr2_host_text_hook_reload",))
+    require("cpp/core/visual/FontScCoverage.h", (
+        "kScCoreProbe",
+        "kScExtendedProbe",
+        "FT_SFNT_OS2",
+        "ulCodePageRange1",
+        "classifyCjkRegion",
+        "probeSimplifiedChinese",
+    ))
+    require("cpp/core/visual/FontImpl.cpp", (
+        "TVPRegisterFontFace",
+        "TVPRegisteredFontSimplifiedChineseScore",
+        "probeSimplifiedChinese",
+    ))
+    require("cpp/core/visual/FontSystem.cpp", (
+        "TVPRegisteredFontSimplifiedChineseScore",
+    ))
     require("platforms/web/jspi_jsc_mainloop_fix.js", ("krkr2StopMainLoop",))
     require("cpp/core/environ/web/HostBookmarkBridge.cpp", (
         "krkr2_host_load_bookmark_is_ready",

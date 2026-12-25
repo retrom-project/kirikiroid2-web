@@ -12,6 +12,7 @@ extern void TVPGetAllFontList(std::vector<ttstr> &list);
 extern const ttstr &TVPGetDefaultFontName();
 #ifdef __EMSCRIPTEN__
 extern bool TVPHasRegisteredFont(const ttstr &name);
+extern int TVPRegisteredFontSimplifiedChineseScore(const ttstr &name);
 extern bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name);
 extern ttstr TVPFindRegisteredSongtiFont(const ttstr &requested);
 extern ttstr TVPLoadWebCjkFallbackFont();
@@ -81,10 +82,15 @@ ttstr FontSystem::GetBeingFont(ttstr fonts) {
             "force_default_font", false);
 #ifdef __EMSCRIPTEN__
     if(TVPWebTextHookFontPriority()) {
-        // Preserve a real game-bundled scalable font that passes the canonical
-        // Simplified Chinese coverage probe; otherwise prioritize Noto Sans SC.
+        // Preserve the highest-ranked game-bundled scalable font that passes
+        // the Simplified Chinese region + core coverage probe (preferring
+        // SC-region + full Tier 2 > SC-region + partial Tier 2 > neutral +
+        // full Tier 2 > neutral + partial Tier 2); otherwise prioritize
+        // Noto Sans SC.
         if(!force_default_font) {
             ttstr probeFonts = fonts;
+            ttstr bestFont;
+            int bestScore = 0;
             while(probeFonts != TJS_W("")) {
                 ttstr fontname;
                 int pos = probeFonts.IndexOf(TJS_W(","));
@@ -114,16 +120,22 @@ ttstr FontSystem::GetBeingFont(ttstr fonts) {
                         fontname = registered;
                     }
                 }
-                if(TVPRegisteredFontCoversSimplifiedChinese(fontname)) {
-                    if(vfont && fontname.c_str()[0] != TJS_W('@')) {
-                        return TJS_W("@") + fontname;
-                    }
-                    return fontname;
+                const int score =
+                    TVPRegisteredFontSimplifiedChineseScore(fontname);
+                if(score > bestScore) {
+                    bestScore = score;
+                    bestFont = fontname;
                 }
+            }
+            if(bestScore > 0) {
+                if(vfont && bestFont.c_str()[0] != TJS_W('@')) {
+                    return TJS_W("@") + bestFont;
+                }
+                return bestFont;
             }
         }
         const ttstr &defaultFont = TVPGetDefaultFontName();
-        if(TVPRegisteredFontCoversSimplifiedChinese(defaultFont)) {
+        if(TVPRegisteredFontSimplifiedChineseScore(defaultFont) > 0) {
             return vfont ? ttstr(TJS_W("@")) + defaultFont : defaultFont;
         }
         const auto substitute = TVPLoadWebCjkFallbackFont();
