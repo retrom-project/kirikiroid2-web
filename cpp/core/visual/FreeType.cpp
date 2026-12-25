@@ -151,6 +151,14 @@ tGenericFreeTypeFace::tGenericFreeTypeFace(const ttstr &fontname,
         // GetFaceNameList() so we don't parse every face (and re-parse index)
         // on every tGenericFreeTypeFace construction.
         tjs_uint index = TVP_GET_FACE_INDEX_FROM_OPTIONS(options);
+#ifdef __EMSCRIPTEN__
+        if(index == 0) {
+            if(TVPFontNamePathInfo *info = TVPFindFont(fontname);
+               info && info->Index > 0) {
+                index = static_cast<tjs_uint>(info->Index);
+            }
+        }
+#endif
         if(!OpenFaceByIndex(index, Face)) {
             // フォントを開けなかった
             TVPThrowExceptionMessage(TVPFontCannotBeUsed, fontname);

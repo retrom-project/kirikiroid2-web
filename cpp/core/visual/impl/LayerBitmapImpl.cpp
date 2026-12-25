@@ -198,7 +198,17 @@ static tTVPAtExit
     TVPUnmapAllPrerenderedFontsAtExit(TVP_ATEXIT_PRI_PREPARE,
                                       TVPUnmapAllPrerenderedFonts);
 //---------------------------------------------------------------------------
+#ifdef __EMSCRIPTEN__
+extern bool TVPWebTextHookFontPriority();
+#endif
 static tTVPPrerenderedFont *TVPGetPrerenderedMappedFont(const tTVPFont &font) {
+#ifdef __EMSCRIPTEN__
+    if(TVPWebTextHookFontPriority()) {
+        // Pre-rendered .tft bitmap fonts are never full-SC; route away to
+        // scalable FreeType font resolution while font_priority is active.
+        return nullptr;
+    }
+#endif
     // search mapped prerendered font
     std::vector<tTVPPrerenderedFontMap>::iterator i;
     for(i = TVPPrerenderedFontMapVector.begin();

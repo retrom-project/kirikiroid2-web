@@ -17,11 +17,39 @@
 extern void TVPUninitializeFreeFont();
 extern FontSystem *TVPFontSystem;
 extern const ttstr &TVPGetDefaultFontName();
+#ifdef __EMSCRIPTEN__
+extern ttstr TVPLoadWebCjkFallbackFont();
+extern bool TVPWebTextHookFontPriority();
+#endif
 void FreeTypeFontRasterizer::ApplyFallbackFace() {
-    if(!FaceFallback && Face &&
-       Face->GetFontName() != TVPGetDefaultFontName()) {
-        FaceFallback = new tFreeTypeFace(TVPGetDefaultFontName(), 0);
+    ttstr fallbackName = TVPGetDefaultFontName();
+#ifdef __EMSCRIPTEN__
+    if(TVPWebTextHookFontPriority()) {
+        const ttstr cjkFallback = TVPLoadWebCjkFallbackFont();
+        if(!cjkFallback.IsEmpty()) {
+            fallbackName = cjkFallback;
+        }
     }
+    const ttstr faceName =
+        (Face && !Face->GetFontName().IsEmpty() &&
+         Face->GetFontName().c_str()[0] == TJS_W('@'))
+            ? ttstr(Face->GetFontName().c_str() + 1)
+            : (Face ? Face->GetFontName() : ttstr());
+    if(FaceFallback &&
+       (FaceFallback->GetFontName() != fallbackName ||
+        faceName == fallbackName)) {
+        delete FaceFallback;
+        FaceFallback = nullptr;
+    }
+    if(!FaceFallback && Face && faceName != fallbackName) {
+        FaceFallback = new tFreeTypeFace(fallbackName, 0);
+    }
+#else
+    if(!FaceFallback && Face &&
+       Face->GetFontName() != fallbackName) {
+        FaceFallback = new tFreeTypeFace(fallbackName, 0);
+    }
+#endif
     if(!FaceFallback)
         return;
     FaceFallback->SetHeight(CurrentFont.Height < 0 ? -CurrentFont.Height
@@ -259,6 +287,14 @@ void FreeTypeFontRasterizer::GetGlyphDrawRect(const ttstr &text,
         tjs_int ax, ay;
         tTVPRect rt(0, 0, 0, 0);
         bool result = Face->GetGlyphRectFromCharcode(rt, ch, ax, ay);
+#ifdef __EMSCRIPTEN__
+        if(result == false && !isUnicodeSpace(ch)) {
+            ApplyFallbackFace();
+            if(FaceFallback) {
+                result = FaceFallback->GetGlyphRectFromCharcode(rt, ch, ax, ay);
+            }
+        }
+#endif
         if(result == false)
             result = Face->GetGlyphRectFromCharcode(rt, Face->GetDefaultChar(),
                                                     ax, ay);

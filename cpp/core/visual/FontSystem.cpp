@@ -12,8 +12,10 @@ extern void TVPGetAllFontList(std::vector<ttstr> &list);
 extern const ttstr &TVPGetDefaultFontName();
 #ifdef __EMSCRIPTEN__
 extern bool TVPHasRegisteredFont(const ttstr &name);
+extern bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name);
 extern ttstr TVPFindRegisteredSongtiFont(const ttstr &requested);
 extern ttstr TVPLoadWebCjkFallbackFont();
+extern bool TVPWebTextHookFontPriority();
 #endif
 
 void FontSystem::InitFontNames() {
@@ -77,6 +79,59 @@ ttstr FontSystem::GetBeingFont(ttstr fonts) {
     static bool force_default_font =
         IndividualConfigManager::GetInstance()->GetValue<bool>(
             "force_default_font", false);
+#ifdef __EMSCRIPTEN__
+    if(TVPWebTextHookFontPriority()) {
+        // Preserve a real game-bundled scalable font that passes the canonical
+        // Simplified Chinese coverage probe; otherwise prioritize Noto Sans SC.
+        if(!force_default_font) {
+            ttstr probeFonts = fonts;
+            while(probeFonts != TJS_W("")) {
+                ttstr fontname;
+                int pos = probeFonts.IndexOf(TJS_W(","));
+                if(pos != -1) {
+                    const auto candidate = probeFonts.SubString(0, pos);
+                    const auto trimmed = FontNameCandidates::trim(
+                        {candidate.c_str(),
+                         static_cast<std::size_t>(candidate.length())});
+                    fontname = ttstr(trimmed.data(), trimmed.size());
+                    probeFonts = probeFonts.SubString(pos + 1, -1);
+                } else {
+                    const auto trimmed = FontNameCandidates::trim(
+                        {probeFonts.c_str(),
+                         static_cast<std::size_t>(probeFonts.length())});
+                    fontname = ttstr(trimmed.data(), trimmed.size());
+                    probeFonts = TJS_W("");
+                }
+                if(fontname == TJS_W("")) {
+                    continue;
+                }
+                if(FontNameCandidates::requestsSongti(
+                       {fontname.c_str(),
+                        static_cast<std::size_t>(fontname.length())})) {
+                    const auto registered =
+                        TVPFindRegisteredSongtiFont(fontname);
+                    if(!registered.IsEmpty()) {
+                        fontname = registered;
+                    }
+                }
+                if(TVPRegisteredFontCoversSimplifiedChinese(fontname)) {
+                    if(vfont && fontname.c_str()[0] != TJS_W('@')) {
+                        return TJS_W("@") + fontname;
+                    }
+                    return fontname;
+                }
+            }
+        }
+        const ttstr &defaultFont = TVPGetDefaultFontName();
+        if(TVPRegisteredFontCoversSimplifiedChinese(defaultFont)) {
+            return vfont ? ttstr(TJS_W("@")) + defaultFont : defaultFont;
+        }
+        const auto substitute = TVPLoadWebCjkFallbackFont();
+        if(!substitute.IsEmpty())
+            return vfont ? ttstr(TJS_W("@")) + substitute : substitute;
+    }
+#endif
+
 #ifdef __EMSCRIPTEN__
     bool missingSongti = false;
 #endif
