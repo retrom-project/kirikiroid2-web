@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
     # 2. Emscripten bridge contract test with minimal stub headers.
     stub_inc = tmp / "stubs"
     stub_inc.mkdir()
-    for hdr in ("tjsCommHead.h", "tjsString.h", "tjs.h", "StorageIntf.h", "SysInitIntf.h", "emscripten.h"):
+    for hdr in ("tjsCommHead.h", "tjsString.h", "tjs.h", "MsgIntf.h", "StorageIntf.h", "SysInitIntf.h", "emscripten.h"):
         (stub_inc / hdr).write_text("// test stub\n", encoding="utf-8")
     bridge_exe = tmp / "host-text-hook-bridge"
     subprocess.run([

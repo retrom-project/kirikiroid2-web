@@ -66,6 +66,22 @@ void TVPReleaseFontLibrary() {
     }
 }
 //---------------------------------------------------------------------------
+#ifdef __EMSCRIPTEN__
+static void TVPRegisterFontFace(const ttstr &fontname,
+                                const TVPFontNamePathInfo &info) {
+    // Within a single TTC/OTC collection sharing a family name (e.g. pan-CJK
+    // JP/SC/TC/KR collections), retain the higher-scoring Simplified Chinese
+    // face regardless of face-index order.
+    if(TVPFontNamePathInfo *existing = TVPFontNames.Find(fontname)) {
+        if(existing->Path == info.Path &&
+           existing->ScCoverageScore > info.ScCoverageScore) {
+            return;
+        }
+    }
+    TVPFontNames.Add(fontname, info);
+}
+#endif
+
 static int TVPInternalEnumFonts(
     FT_Byte *pBuf, int buflen, const ttstr &FontPath,
     const std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> &getter,
@@ -92,8 +108,10 @@ static int TVPInternalEnumFonts(
         }
         if(FT_IS_SCALABLE(fontface)) {
 #ifdef __EMSCRIPTEN__
-            const bool coversSC =
-                FontScCoverage::faceCoversSimplifiedChinese(fontface);
+            const FontScCoverage::ScCoverageResult scProbe =
+                FontScCoverage::probeSimplifiedChinese(fontface);
+            const bool coversSC = scProbe.eligible;
+            const int scScore = scProbe.score;
 #endif
             FT_UInt namecount = FT_Get_Sfnt_Name_Count(fontface);
             int addCount = 0;
@@ -154,12 +172,15 @@ static int TVPInternalEnumFonts(
 #ifdef __EMSCRIPTEN__
                 info.Index = i;
                 info.CoversSimplifiedChinese = coversSC;
+                info.ScCoverageScore = scScore;
                 info.IsInternalFallback = isInternalFallback;
+                info.Getter = getter;
+                TVPRegisterFontFace(fontname, info);
 #else
                 info.Index = j;
-#endif
                 info.Getter = getter;
                 TVPFontNames.Add(fontname, info);
+#endif
                 addCount = 1;
             }
             /*if (!addCount)*/ {
@@ -169,10 +190,14 @@ static int TVPInternalEnumFonts(
                 info.Index = i;
 #ifdef __EMSCRIPTEN__
                 info.CoversSimplifiedChinese = coversSC;
+                info.ScCoverageScore = scScore;
                 info.IsInternalFallback = isInternalFallback;
-#endif
+                info.Getter = getter;
+                TVPRegisterFontFace(fontname, info);
+#else
                 info.Getter = getter;
                 TVPFontNames.Add(fontname, info);
+#endif
             }
             ++faceCount;
         }
@@ -398,10 +423,16 @@ bool TVPHasRegisteredFont(const ttstr &name) {
     return TVPFindFont(name) != nullptr;
 }
 
-bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name) {
+int TVPRegisteredFontSimplifiedChineseScore(const ttstr &name) {
     TVPFontNamePathInfo *info = TVPFindFont(name);
-    return info != nullptr && !info->IsInternalFallback &&
-           info->CoversSimplifiedChinese;
+    if(!info || info->IsInternalFallback || !info->CoversSimplifiedChinese) {
+        return 0;
+    }
+    return info->ScCoverageScore;
+}
+
+bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name) {
+    return TVPRegisteredFontSimplifiedChineseScore(name) > 0;
 }
 
 ttstr TVPFindRegisteredSongtiFont(const ttstr &requested) {

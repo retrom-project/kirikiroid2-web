@@ -64,7 +64,8 @@ std::uint32_t sfntChecksum(const std::vector<std::uint8_t> &data) {
 }
 
 std::vector<std::uint8_t> buildSyntheticTtf(const std::string &familyName,
-                                            std::vector<std::uint16_t> cps) {
+                                            std::vector<std::uint16_t> cps,
+                                            std::uint32_t codePageRange1 = 0x00040001u) {
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
     cps.erase(std::remove_if(cps.begin(), cps.end(),
@@ -238,7 +239,7 @@ std::vector<std::uint8_t> buildSyntheticTtf(const std::string &familyName,
     pushU16(os2, cps.empty() ? 0x20 : cps.back());
     pushI16(os2, 800); pushI16(os2, -200); pushI16(os2, 0);
     pushU16(os2, 800); pushU16(os2, 200);
-    pushU32(os2, 0x00040001u); pushU32(os2, 0);
+    pushU32(os2, codePageRange1); pushU32(os2, 0);
 
     std::vector<std::uint8_t> post;
     pushU32(post, 0x00030000);
@@ -355,6 +356,7 @@ struct TVPFontNamePathInfo {
     std::function<tTJSBinaryStream *(TVPFontNamePathInfo *)> Getter;
     int Index{};
     bool CoversSimplifiedChinese = false;
+    int ScCoverageScore = 0;
     bool IsInternalFallback = false;
     std::shared_ptr<std::vector<std::uint8_t>> Bytes;
 };
@@ -422,7 +424,10 @@ static int registerFontBytes(const std::vector<std::uint8_t> &bytes,
         }
         if(FT_IS_SCALABLE(face)) {
             ++gProbeCount;
-            const bool coversSC = FontScCoverage::faceCoversSimplifiedChinese(face);
+            const FontScCoverage::ScCoverageResult scProbe =
+                FontScCoverage::probeSimplifiedChinese(face);
+            const bool coversSC = scProbe.eligible;
+            const int scScore = scProbe.score;
             const FT_UInt nameCount = FT_Get_Sfnt_Name_Count(face);
             for(FT_UInt j = 0; j < nameCount; ++j) {
                 FT_SfntName name{};
@@ -441,18 +446,20 @@ static int registerFontBytes(const std::vector<std::uint8_t> &bytes,
                 info.Path = path;
                 info.Index = i;
                 info.CoversSimplifiedChinese = coversSC;
+                info.ScCoverageScore = scScore;
                 info.IsInternalFallback = isInternalFallback;
                 info.Bytes = shared;
-                TVPFontNames.Add(ttstr(u16), info);
+                TVPRegisterFontFace(ttstr(u16), info);
             }
             if(face->family_name) {
                 TVPFontNamePathInfo info;
                 info.Path = path;
                 info.Index = i;
                 info.CoversSimplifiedChinese = coversSC;
+                info.ScCoverageScore = scScore;
                 info.IsInternalFallback = isInternalFallback;
                 info.Bytes = shared;
-                TVPFontNames.Add(ttstr(face->family_name), info);
+                TVPRegisterFontFace(ttstr(face->family_name), info);
             }
             ++added;
         }
@@ -529,12 +536,8 @@ int main(int argc, char **argv) {
                 "failed to register internal DroidSansFallback");
         gDefaultFontName = ttstr(TJS_W("Droid Sans Fallback"));
 
-        // 2. Build synthetic fonts:
-        //    (a) GameFullSC: all 24 probe chars + all 5 anomaly strings (deliberately omitting U+3400 rare glyph).
-        //    (b) GameSubsetSC: 20 common SC probe chars + 鱼烧 + 骤, missing 鲷/邋/遢.
-        //    (c) GameMissingOneSC: 23 probe chars, missing only 骤 (U+9AA4).
-        //    (d) GameJPOnly: ASCII + Hiragana/Katakana + JP kanji only.
-        //    (e) DualTTC: face 0 = JP-only ("DualTTC JP"), face 1 = full-SC ("DualTTC SC").
+        // 2. Build synthetic fonts exercising Tier 1 core, Tier 2 extended,
+        //    OpenType OS/2 + SFNT name region checks, and TTC selection:
         const char *anomalyStrings[] = {
             "鲷鱼烧",
             "邋遢",
@@ -550,49 +553,106 @@ int main(int argc, char **argv) {
             auto decoded = decodeUtf8ToBmp(s);
             fullScCps.insert(fullScCps.end(), decoded.begin(), decoded.end());
         }
-        const auto fullScTtf = buildSyntheticTtf("GameFullSC", fullScCps);
+        const auto fullScTtf = buildSyntheticTtf("GameFullSC", fullScCps, 0x00040001u);
 
+        // Tier 1 complete (20/20) + 1/4 Tier 2 (骤), missing rare 鲷/邋/遢:
+        // accepted with per-glyph fallback to Noto Sans SC (score 101).
         std::vector<std::uint16_t> subsetScCps;
-        for(std::size_t i = 0; i < 20; ++i) {
-            subsetScCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
+        for(std::uint32_t cp : FontScCoverage::kScCoreProbe) {
+            subsetScCps.push_back(static_cast<std::uint16_t>(cp));
         }
         subsetScCps.push_back(0x9AA4); // 骤
-        for(std::uint16_t cp : decodeUtf8ToBmp("鱼烧你从以前起就有一位未婚妻。")) {
+        for(std::uint16_t cp : decodeUtf8ToBmp("鱼烧【Retrom外置简中】ONScripter-Yuri『你从以前起就有一位未婚妻。』「…欢迎光临星象馆」")) {
             subsetScCps.push_back(cp);
         }
-        const auto subsetScTtf = buildSyntheticTtf("GameSubsetSC", subsetScCps);
+        const auto subsetScTtf = buildSyntheticTtf("GameSubsetSC", subsetScCps, 0x00040001u);
 
-        std::vector<std::uint16_t> missingOneCps;
+        // Tier 1 complete (20/20) + 3/4 Tier 2 (missing only 骤): score 103.
+        std::vector<std::uint16_t> missingRareCps;
         for(std::size_t i = 0; i < 23; ++i) {
-            missingOneCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
+            missingRareCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
         }
-        const auto missingOneTtf = buildSyntheticTtf("GameMissingOneSC", missingOneCps);
+        const auto missingRareTtf = buildSyntheticTtf("GameMissingOneRareSC", missingRareCps, 0x00040001u);
 
+        // Missing a Tier 1 core character (这 U+8FD9) while having all 4 Tier 2 chars: REJECTED.
+        std::vector<std::uint16_t> missingCoreCps;
+        for(std::size_t i = 1; i < 24; ++i) {
+            missingCoreCps.push_back(static_cast<std::uint16_t>(FontScCoverage::kScCoverageProbe[i]));
+        }
+        const auto missingCoreTtf = buildSyntheticTtf("GameMissingCoreSC", missingCoreCps, 0x00040001u);
+
+        // JP-only glyphs (fails both region & Tier 1).
         std::vector<std::uint16_t> jpOnlyCps;
         for(std::uint16_t cp = 0x20; cp <= 0x7E; ++cp) jpOnlyCps.push_back(cp);
         for(std::uint16_t cp : decodeUtf8ToBmp("日本語テストひらがなカタカナ未婚妻")) {
             jpOnlyCps.push_back(cp);
         }
-        const auto jpOnlyTtf = buildSyntheticTtf("GameJPOnly", jpOnlyCps);
+        const auto jpOnlyTtf = buildSyntheticTtf("GameJPOnly", jpOnlyCps, 0x00020001u);
 
+        // Pan-CJK JP font covering ALL 24 probe chars:
+        // (1) Neutral family name + OS/2 JP bit 17 without SC bit 18 -> REJECTED!
+        const auto panCjkJpOs2Ttf = buildSyntheticTtf("PanCjkUnlabeled", fullScCps, 0x00020001u);
+        // (2) Explicit JP name marker ("Source Han Sans JP") even with BOTH JP+SC OS/2 bits -> REJECTED!
+        const auto panCjkJpNameTtf = buildSyntheticTtf("Source Han Sans JP", fullScCps, 0x00060001u);
+        // (3) TC (bit 20) & KR (bit 19) pan-CJK fonts covering all 24 chars -> REJECTED!
+        const auto panCjkTcTtf = buildSyntheticTtf("PanCjkTCFace", fullScCps, 0x00100001u);
+        const auto panCjkKrTtf = buildSyntheticTtf("PanCjkKRFace", fullScCps, 0x00080001u);
+
+        // Region-neutral fonts (no CJK codepage bits, neutral name including
+        // "Script" to verify no "sc" substring false positive): accepted with
+        // neutral scores (14 for full Tier 2, 12 for 2/4 Tier 2).
+        const auto neutralFullTtf = buildSyntheticTtf("MyScriptFont", fullScCps, 0x00000001u);
+        std::vector<std::uint16_t> neutralPartCps;
+        for(std::uint32_t cp : FontScCoverage::kScCoreProbe) {
+            neutralPartCps.push_back(static_cast<std::uint16_t>(cp));
+        }
+        neutralPartCps.push_back(0x9CB7); // 鲷
+        neutralPartCps.push_back(0x9AA4); // 骤
+        const auto neutralPartTtf = buildSyntheticTtf("NeutralPartial", neutralPartCps, 0x00000001u);
+
+        // TTCs:
+        // (a) Distinct family names where face 0 is pan-CJK JP covering all 24 chars and face 1 is SC.
         const auto dualTtc = buildSyntheticTtc({
-            buildSyntheticTtf("DualTTC JP", jpOnlyCps),
-            buildSyntheticTtf("DualTTC SC", fullScCps),
+            buildSyntheticTtf("DualTTC JP", fullScCps, 0x00020001u),
+            buildSyntheticTtf("DualTTC SC", fullScCps, 0x00040001u),
+        });
+        // (b) Shared family name [JP pan-CJK, SC] -> selects SC face (index 1).
+        const auto sharedJpFirstTtc = buildSyntheticTtc({
+            buildSyntheticTtf("SharedCJK", fullScCps, 0x00020001u),
+            buildSyntheticTtf("SharedCJK", fullScCps, 0x00040001u),
+        });
+        // (c) Shared family name [SC, JP pan-CJK] -> retains SC face (index 0).
+        const auto sharedScFirstTtc = buildSyntheticTtc({
+            buildSyntheticTtf("SharedCJKRev", fullScCps, 0x00040001u),
+            buildSyntheticTtf("SharedCJKRev", fullScCps, 0x00020001u),
         });
 
         require(registerFontBytes(fullScTtf, ttstr(TJS_W("fonts/GameFullSC.ttf"))) > 0, "GameFullSC reg failed");
         require(registerFontBytes(subsetScTtf, ttstr(TJS_W("fonts/GameSubsetSC.ttf"))) > 0, "GameSubsetSC reg failed");
-        require(registerFontBytes(missingOneTtf, ttstr(TJS_W("fonts/GameMissingOneSC.ttf"))) > 0, "GameMissingOneSC reg failed");
+        require(registerFontBytes(missingRareTtf, ttstr(TJS_W("fonts/GameMissingOneRareSC.ttf"))) > 0, "GameMissingOneRareSC reg failed");
+        require(registerFontBytes(missingCoreTtf, ttstr(TJS_W("fonts/GameMissingCoreSC.ttf"))) > 0, "GameMissingCoreSC reg failed");
         require(registerFontBytes(jpOnlyTtf, ttstr(TJS_W("fonts/GameJPOnly.ttf"))) > 0, "GameJPOnly reg failed");
+        require(registerFontBytes(panCjkJpOs2Ttf, ttstr(TJS_W("fonts/PanCjkUnlabeled.ttf"))) > 0, "PanCjkUnlabeled reg failed");
+        require(registerFontBytes(panCjkJpNameTtf, ttstr(TJS_W("fonts/SourceHanSansJP.ttf"))) > 0, "SourceHanSansJP reg failed");
+        require(registerFontBytes(panCjkTcTtf, ttstr(TJS_W("fonts/PanCjkTCFace.ttf"))) > 0, "PanCjkTCFace reg failed");
+        require(registerFontBytes(panCjkKrTtf, ttstr(TJS_W("fonts/PanCjkKRFace.ttf"))) > 0, "PanCjkKRFace reg failed");
+        require(registerFontBytes(neutralFullTtf, ttstr(TJS_W("fonts/MyScriptFont.ttf"))) > 0, "MyScriptFont reg failed");
+        require(registerFontBytes(neutralPartTtf, ttstr(TJS_W("fonts/NeutralPartial.ttf"))) > 0, "NeutralPartial reg failed");
         require(registerFontBytes(dualTtc, ttstr(TJS_W("fonts/DualTTC.ttc"))) == 2, "DualTTC reg failed");
+        require(registerFontBytes(sharedJpFirstTtc, ttstr(TJS_W("fonts/SharedJpFirst.ttc"))) == 2, "SharedJpFirst reg failed");
+        require(registerFontBytes(sharedScFirstTtc, ttstr(TJS_W("fonts/SharedScFirst.ttc"))) == 2, "SharedScFirst reg failed");
 
         // Direct FreeType coverage checks on real NotoSansSC and optional DejaVuSans.
         {
             FT_Face notoFace = nullptr;
             require(FT_New_Memory_Face(gFT, gNotoBytes.data(), static_cast<FT_Long>(gNotoBytes.size()), 0, &notoFace) == 0,
                     "NotoSansSC open failed");
-            require(FontScCoverage::faceCoversSimplifiedChinese(notoFace),
-                    "real NotoSansSC-Regular.otf failed SC coverage probe");
+            const auto notoProbe = FontScCoverage::probeSimplifiedChinese(notoFace);
+            require(notoProbe.eligible &&
+                    notoProbe.region == FontScCoverage::CjkRegion::SimplifiedChinese &&
+                    notoProbe.core_hits == 20 && notoProbe.extended_hits == 4 &&
+                    notoProbe.score == 104,
+                    "real NotoSansSC-Regular.otf failed SC region + full coverage probe");
             FT_Done_Face(notoFace);
         }
         if(argc >= 4 && *argv[3] && std::filesystem::exists(argv[3])) {
@@ -605,27 +665,48 @@ int main(int argc, char **argv) {
             FT_Done_Face(latinFace);
         }
 
-        // Verify cached coverage decisions (no additional probes after registration).
+        // Verify cached coverage decisions & exact ranking scores (no extra probes).
         const int probesAfterRegistration = gProbeCount;
-        require(TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameFullSC"))),
-                "GameFullSC should be cached as SC-covered");
-        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameSubsetSC"))),
-                "GameSubsetSC missing 鲷/邋/遢 must be rejected");
-        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameMissingOneSC"))),
-                "GameMissingOneSC missing 骤 must be rejected");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("GameFullSC"))) == 104,
+                "GameFullSC should score 104 (SC + 4/4 Tier 2)");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("GameMissingOneRareSC"))) == 103,
+                "GameMissingOneRareSC should score 103 (SC + 3/4 Tier 2)");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("GameSubsetSC"))) == 101,
+                "GameSubsetSC should score 101 (SC + 1/4 Tier 2)");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("MyScriptFont"))) == 14,
+                "MyScriptFont should score 14 (Neutral + 4/4 Tier 2, no 'sc' false positive)");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("NeutralPartial"))) == 12,
+                "NeutralPartial should score 12 (Neutral + 2/4 Tier 2)");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameMissingCoreSC"))),
+                "GameMissingCoreSC missing Tier 1 core char '这' must be rejected");
         require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("GameJPOnly"))),
                 "GameJPOnly must be rejected");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("PanCjkUnlabeled"))),
+                "JP OS/2 pan-CJK font covering all 24 chars must be rejected as SC primary");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("Source Han Sans JP"))),
+                "JP-named pan-CJK font covering all 24 chars must be rejected even with SC OS/2 bit");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("PanCjkTCFace"))),
+                "TC OS/2 pan-CJK font covering all 24 chars must be rejected as SC primary");
+        require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("PanCjkKRFace"))),
+                "KR OS/2 pan-CJK font covering all 24 chars must be rejected as SC primary");
         require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("DualTTC JP"))),
-                "DualTTC face 0 (JP) must be rejected");
-        require(TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("DualTTC SC"))),
-                "DualTTC face 1 (SC) must be accepted");
+                "DualTTC face 0 (pan-CJK JP) must be rejected");
+        require(TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("DualTTC SC"))) == 104,
+                "DualTTC face 1 (SC) must score 104");
+        require(TVPFindFont(ttstr(TJS_W("SharedCJK")))->Index == 1 &&
+                TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("SharedCJK"))) == 104,
+                "SharedCJK TTC [JP, SC] must select SC face 1");
+        require(TVPFindFont(ttstr(TJS_W("SharedCJKRev")))->Index == 0 &&
+                TVPRegisteredFontSimplifiedChineseScore(ttstr(TJS_W("SharedCJKRev"))) == 104,
+                "SharedCJKRev TTC [SC, JP] must retain SC face 0");
         require(!TVPRegisteredFontCoversSimplifiedChinese(ttstr(TJS_W("Droid Sans Fallback"))),
                 "internal DroidSansFallback must not be treated as game-bundled SC");
         require(gProbeCount == probesAfterRegistration, "SC coverage probe was not cached per face");
 
         FontSystem fonts;
 
-        // (a) Under font_priority=true, full-SC bundled game fonts are preserved.
+        // (a) Under font_priority=true, SC-eligible game fonts are preserved and
+        //     ranked: SC+full > SC+partial > Neutral+full > Neutral+partial.
         gFontPriority = true;
         require(fonts.GetBeingFont(ttstr(TJS_W("GameFullSC"))) == ttstr(TJS_W("GameFullSC")),
                 "full-SC game font was not preserved under font_priority=true");
@@ -633,18 +714,36 @@ int main(int argc, char **argv) {
                 "vertical full-SC game font was not preserved under font_priority=true");
         require(fonts.GetBeingFont(ttstr(TJS_W("DualTTC SC"))) == ttstr(TJS_W("DualTTC SC")),
                 "TTC full-SC face was not preserved under font_priority=true");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))) == ttstr(TJS_W("GameSubsetSC")),
+                "SC font missing only rare Tier 2 chars (鲷/邋/遢) must be preserved with per-glyph fallback");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameMissingOneRareSC"))) == ttstr(TJS_W("GameMissingOneRareSC")),
+                "SC font missing only rare Tier 2 char (骤) must be preserved with per-glyph fallback");
         require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC,GameFullSC"))) == ttstr(TJS_W("GameFullSC")),
-                "candidate list did not skip subsetted font in favor of full-SC font");
+                "candidate list did not prefer SC+full (104) over SC+partial (101)");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC,GameMissingOneRareSC"))) == ttstr(TJS_W("GameMissingOneRareSC")),
+                "candidate list did not prefer higher Tier 2 hit count (103 > 101)");
+        require(fonts.GetBeingFont(ttstr(TJS_W("MyScriptFont,GameSubsetSC"))) == ttstr(TJS_W("GameSubsetSC")),
+                "candidate list did not prefer SC-region partial (101) over Neutral full (14)");
+        require(fonts.GetBeingFont(ttstr(TJS_W("NeutralPartial,MyScriptFont"))) == ttstr(TJS_W("MyScriptFont")),
+                "candidate list did not prefer Neutral full (14) over Neutral partial (12)");
+        require(fonts.GetBeingFont(ttstr(TJS_W("Source Han Sans JP,PanCjkUnlabeled,GameSubsetSC"))) == ttstr(TJS_W("GameSubsetSC")),
+                "candidate list did not skip JP pan-CJK faces in favor of SC face");
 
-        // (b) Subsetted SC font (missing 鲷/邋/遢 or missing 骤) is rejected -> Noto Sans SC.
-        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))) == ttstr(TJS_W("Noto Sans SC")),
-                "subsetted SC font was not switched to Noto Sans SC");
-        require(fonts.GetBeingFont(ttstr(TJS_W("GameMissingOneSC"))) == ttstr(TJS_W("Noto Sans SC")),
-                "subsetted SC font missing 骤 was not switched to Noto Sans SC");
+        // (b) Missing Tier 1 core char -> rejected -> Noto Sans SC.
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameMissingCoreSC"))) == ttstr(TJS_W("Noto Sans SC")),
+                "font missing Tier 1 core char was not switched to Noto Sans SC");
 
-        // (c) JP/Latin-only font, TTC JP face, unregistered Windows alias, internal fallback -> Noto Sans SC.
+        // (c) JP/KR/TC pan-CJK fonts, JP-only font, TTC JP face, Windows alias, internal fallback -> Noto Sans SC.
         require(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))) == ttstr(TJS_W("Noto Sans SC")),
                 "JP-only font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("PanCjkUnlabeled"))) == ttstr(TJS_W("Noto Sans SC")),
+                "JP OS/2 pan-CJK font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("Source Han Sans JP"))) == ttstr(TJS_W("Noto Sans SC")),
+                "Source Han Sans JP pan-CJK font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("PanCjkTCFace"))) == ttstr(TJS_W("Noto Sans SC")),
+                "TC pan-CJK font was not switched to Noto Sans SC");
+        require(fonts.GetBeingFont(ttstr(TJS_W("PanCjkKRFace"))) == ttstr(TJS_W("Noto Sans SC")),
+                "KR pan-CJK font was not switched to Noto Sans SC");
         require(fonts.GetBeingFont(ttstr(TJS_W("DualTTC JP"))) == ttstr(TJS_W("Noto Sans SC")),
                 "TTC JP face was not switched to Noto Sans SC");
         require(fonts.GetBeingFont(ttstr(TJS_W("ＭＳ ゴシック"))) == ttstr(TJS_W("Noto Sans SC")),
@@ -668,29 +767,40 @@ int main(int argc, char **argv) {
         restored->Release();
         TVPPrerenderedFontMapVector.clear();
 
-        // (e) Under font_priority=true, verify fallback selection + anomaly strings render non-zero glyphs without tofu.
+        // (e) Under font_priority=true, verify preserved SC fonts + per-glyph Noto Sans SC
+        //     fallback render all anomaly strings without tofu!
         gFontPriority = true;
         auto gameFullFace = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameFullSC"))));
         auto notoFace = openRegisteredFace(TVPLoadWebCjkFallbackFont());
-        auto switchedFromSubset = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))));
-        auto switchedFromJp = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))));
-        auto ttcScFace = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("DualTTC SC"))));
-        require(switchedFromSubset->name == ttstr(TJS_W("Noto Sans SC")), "subset switch face mismatch");
-        require(switchedFromJp->name == ttstr(TJS_W("Noto Sans SC")), "jp switch face mismatch");
-        require(ttcScFace->face->face_index == 1, "TTC face index 1 was not opened");
+        auto preservedSubset = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))));
+        auto switchedFromCoreMiss = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("GameMissingCoreSC"))));
+        auto switchedFromJpPan = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("Source Han Sans JP"))));
+        auto ttcScFace = openRegisteredFace(fonts.GetBeingFont(ttstr(TJS_W("SharedCJK"))));
+        require(preservedSubset->name == ttstr(TJS_W("GameSubsetSC")), "tier-2 partial SC font was not preserved");
+        require(switchedFromCoreMiss->name == ttstr(TJS_W("Noto Sans SC")), "core-missing switch face mismatch");
+        require(switchedFromJpPan->name == ttstr(TJS_W("Noto Sans SC")), "JP pan-CJK switch face mismatch");
+        require(ttcScFace->face->face_index == 1, "SharedCJK TTC face index 1 was not opened");
 
         for(const char *s : anomalyStrings) {
             for(std::uint16_t cp : decodeUtf8ToBmp(s)) {
                 bool usedFb = false;
                 require(resolveGlyphWithFallback(gameFullFace->face, notoFace->face, cp, usedFb) && !usedFb,
                         "full-SC game font failed to resolve anomaly glyph natively");
-                require(resolveGlyphWithFallback(switchedFromSubset->face, nullptr, cp, usedFb),
-                        "switched Noto Sans SC (from subset) failed to resolve anomaly glyph");
-                require(resolveGlyphWithFallback(switchedFromJp->face, nullptr, cp, usedFb),
-                        "switched Noto Sans SC (from JP) failed to resolve anomaly glyph");
+                require(resolveGlyphWithFallback(preservedSubset->face, notoFace->face, cp, usedFb),
+                        "preserved Tier-2-partial SC font + Noto Sans SC fallback failed to resolve anomaly glyph");
+                require(resolveGlyphWithFallback(switchedFromCoreMiss->face, nullptr, cp, usedFb),
+                        "switched Noto Sans SC (from missing core) failed to resolve anomaly glyph");
+                require(resolveGlyphWithFallback(switchedFromJpPan->face, nullptr, cp, usedFb),
+                        "switched Noto Sans SC (from JP pan-CJK) failed to resolve anomaly glyph");
                 require(resolveGlyphWithFallback(ttcScFace->face, notoFace->face, cp, usedFb) && !usedFb,
-                        "TTC full-SC face failed to resolve anomaly glyph");
+                        "TTC SC face failed to resolve anomaly glyph");
             }
+        }
+        // Verify rare Tier 2 glyphs missing from GameSubsetSC (鲷 U+9CB7) actually use Noto Sans SC fallback!
+        {
+            bool usedFb = false;
+            require(resolveGlyphWithFallback(preservedSubset->face, notoFace->face, 0x9CB7u, usedFb) && usedFb,
+                    "rare glyph missing from Tier-2-partial SC font did not fall back to Noto Sans SC");
         }
         // Rare glyph omitted from GameFullSC (U+9F99 '龙') falls back cleanly to Noto Sans SC!
         {
@@ -732,15 +842,16 @@ int main(int argc, char **argv) {
 
         // Verify normal behavior is preserved when font_priority=false.
         gFontPriority = false;
-        require(fonts.GetBeingFont(ttstr(TJS_W("GameSubsetSC"))) == ttstr(TJS_W("GameSubsetSC")),
-                "subsetted font was not preserved when font_priority=false");
-        require(fonts.GetBeingFont(ttstr(TJS_W("GameJPOnly"))) == ttstr(TJS_W("GameJPOnly")),
-                "JP-only font was not preserved when font_priority=false");
+        require(fonts.GetBeingFont(ttstr(TJS_W("GameMissingCoreSC"))) == ttstr(TJS_W("GameMissingCoreSC")),
+                "core-missing font was not preserved when font_priority=false");
+        require(fonts.GetBeingFont(ttstr(TJS_W("Source Han Sans JP"))) == ttstr(TJS_W("Source Han Sans JP")),
+                "JP pan-CJK font was not preserved when font_priority=false");
 
         gameFullFace.reset();
         notoFace.reset();
-        switchedFromSubset.reset();
-        switchedFromJp.reset();
+        preservedSubset.reset();
+        switchedFromCoreMiss.reset();
+        switchedFromJpPan.reset();
         ttcScFace.reset();
         FT_Done_FreeType(gFT);
         std::cout << "Web SC font coverage probe, caching, prerendered bypass, and fallback tests passed\n";

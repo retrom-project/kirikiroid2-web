@@ -9,6 +9,7 @@
 
 #include "environ/cocos2d/AppDelegate.h"
 #include "environ/web/HostArguments.h"
+#include "environ/web/HostTextHook.h"
 #include "environ/ui/MainFileSelectorForm.h"
 
 extern "C" void krkr2_install_web_audio_resume();
@@ -52,6 +53,11 @@ int main(int argc, char **argv) {
     static auto plugin_logger = spdlog::stdout_color_mt("plugin");
 
     spdlog::set_default_logger(core_logger);
+
+    // Fail fast before Cocos2d startup or postRun if the browser host supplied
+    // an invalid Module['_textHookBytes'] payload or JS type.
+    if(krkr2_host_text_hook_reload() < 0)
+        return 1;
 
     static auto pAppDelegate = std::make_unique<TVPAppDelegate>();
     return pAppDelegate->run();

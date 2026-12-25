@@ -27,6 +27,9 @@ bool TVPRegisteredFontCoversSimplifiedChinese(const ttstr &name) {
     return TVPHasRegisteredFont(base) &&
         std::find(scCoveredFonts.begin(), scCoveredFonts.end(), base) != scCoveredFonts.end();
 }
+int TVPRegisteredFontSimplifiedChineseScore(const ttstr &name) {
+    return TVPRegisteredFontCoversSimplifiedChinese(name) ? 104 : 0;
+}
 struct RegisteredFontFixture {
     struct Iterator {
         std::size_t at;

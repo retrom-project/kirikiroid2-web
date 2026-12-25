@@ -10,6 +10,7 @@
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
+#include "MsgIntf.h"
 #include "StorageIntf.h"
 #include "SysInitIntf.h"
 #include "tjs.h"
@@ -53,6 +54,199 @@ inline bool StartsWith(std::string_view sv, std::string_view prefix) noexcept {
 inline bool EndsWith(std::string_view sv, std::string_view suffix) noexcept {
     return sv.size() >= suffix.size() &&
            sv.compare(sv.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool StartsWithAsciiCaseInsensitive(std::string_view sv,
+                                    std::string_view prefix) noexcept {
+    if(sv.size() < prefix.size()) return false;
+    for(std::size_t i = 0; i < prefix.size(); ++i) {
+        if(AsciiLower(sv[i]) != AsciiLower(prefix[i])) return false;
+    }
+    return true;
+}
+
+bool EndsWithAsciiCaseInsensitive(std::string_view sv,
+                                  std::string_view suffix) noexcept {
+    if(sv.size() < suffix.size()) return false;
+    const std::size_t off = sv.size() - suffix.size();
+    for(std::size_t i = 0; i < suffix.size(); ++i) {
+        if(AsciiLower(sv[off + i]) != AsciiLower(suffix[i])) return false;
+    }
+    return true;
+}
+
+// Strict RFC 3629 UTF-8 validation: rejects truncated sequences, overlong
+// encodings, UTF-16 surrogates (U+D800..U+DFFF), and codepoints > U+10FFFF.
+// Embedded NUL (0x00) is valid UTF-8 and used as the by_id script delimiter.
+bool IsValidUtf8(std::string_view sv) noexcept {
+    std::size_t i = 0;
+    const std::size_t n = sv.size();
+    while(i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+        if(b0 < 0x80u) {
+            ++i;
+            continue;
+        }
+        if(b0 >= 0xC2u && b0 <= 0xDFu) {
+            if(i + 1 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            if((b1 & 0xC0u) != 0x80u) return false;
+            i += 2;
+            continue;
+        }
+        if(b0 == 0xE0u) {
+            if(i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            if(b1 < 0xA0u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+            continue;
+        }
+        if((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if(i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            if((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+            continue;
+        }
+        if(b0 == 0xEDu) {
+            if(i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            if(b1 < 0x80u || b1 > 0x9Fu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+            continue;
+        }
+        if(b0 == 0xF0u) {
+            if(i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if(b1 < 0x90u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u ||
+               (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        if(b0 >= 0xF1u && b0 <= 0xF3u) {
+            if(i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+               (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        if(b0 == 0xF4u) {
+            if(i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            if(b1 < 0x80u || b1 > 0x8Fu || (b2 & 0xC0u) != 0x80u ||
+               (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string ToAsciiLower(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for(char c : sv) out.push_back(AsciiLower(c));
+    return out;
+}
+
+std::string_view StripLeadingDotSlash(std::string_view sv) noexcept {
+    while(!sv.empty()) {
+        if(StartsWith(sv, "./")) {
+            sv.remove_prefix(2);
+        } else if(sv.front() == '/') {
+            sv.remove_prefix(1);
+        } else {
+            break;
+        }
+    }
+    return sv;
+}
+
+std::vector<std::string> BuildScriptPathCandidates(std::string_view script_path) {
+    std::vector<std::string> candidates;
+    if(script_path.empty()) return candidates;
+
+    std::string norm;
+    norm.reserve(script_path.size());
+    for(char c : script_path) {
+        const char ch = (c == '\\') ? '/' : c;
+        // Collapse repeated '/' outside scheme "://".
+        if(ch == '/' && !norm.empty() && norm.back() == '/' &&
+           !(norm.size() >= 2 && norm[norm.size() - 2] == ':')) {
+            continue;
+        }
+        norm.push_back(ch);
+    }
+
+    if(EndsWithAsciiCaseInsensitive(norm, ".json")) return candidates;
+
+    auto pushUnique = [&](std::string_view raw) {
+        const std::string_view cleaned = StripLeadingDotSlash(raw);
+        if(cleaned.empty() || EndsWithAsciiCaseInsensitive(cleaned, ".json")) {
+            return;
+        }
+        auto addOne = [&](std::string s) {
+            if(std::find(candidates.begin(), candidates.end(), s) ==
+               candidates.end()) {
+                candidates.push_back(std::move(s));
+            }
+        };
+        addOne(std::string(cleaned));
+        std::string lower = ToAsciiLower(cleaned);
+        if(lower != cleaned) {
+            addOne(std::move(lower));
+        }
+    };
+
+    std::string_view stripped = norm;
+    bool from_arc = false;
+    if(StartsWithAsciiCaseInsensitive(stripped, "file://")) {
+        stripped.remove_prefix(7);
+    } else if(StartsWithAsciiCaseInsensitive(stripped, "arc://")) {
+        stripped.remove_prefix(6);
+        from_arc = true;
+    }
+    stripped = StripLeadingDotSlash(stripped);
+
+    std::string_view rel = stripped;
+    const std::size_t gt = stripped.rfind('>');
+    if(gt != std::string_view::npos) {
+        pushUnique(stripped);
+        rel = StripLeadingDotSlash(stripped.substr(gt + 1));
+    } else if(from_arc) {
+        const std::size_t slash = stripped.find('/');
+        if(slash != std::string_view::npos) {
+            rel = StripLeadingDotSlash(stripped.substr(slash + 1));
+        }
+    }
+
+    // Add full archive-relative path and each slash-delimited suffix down to
+    // the basename, preserving most-specific-first priority.
+    std::string_view cur = rel;
+    while(!cur.empty()) {
+        pushUnique(cur);
+        const std::size_t slash = cur.find('/');
+        if(slash == std::string_view::npos) break;
+        cur = StripLeadingDotSlash(cur.substr(slash + 1));
+    }
+    return candidates;
 }
 
 bool HasMoreThanOneCodePoint(std::string_view utf8) noexcept {
@@ -226,6 +420,33 @@ bool IsTrailingControlTag(std::string_view tag) {
            name == "er" || name == "cm";
 }
 
+bool IsClosingInlineTag(std::string_view tag) {
+    std::string name;
+    bool has_no_attrs = false;
+    if(!ExtractBracketTagInfo(tag, name, has_no_attrs) || !has_no_attrs) {
+        return false;
+    }
+    return name == "endlink" || name == "resetfont";
+}
+
+bool IsTranslatableTagAttr(std::string_view cmd, std::string_view attr) noexcept {
+    if(cmd == "ch" || cmd == "emb" || cmd == "ptext") {
+        return attr == "text";
+    }
+    if(cmd == "glink") {
+        return attr == "text" || attr == "hint";
+    }
+    if(cmd == "button" || cmd == "link") {
+        return attr == "hint";
+    }
+    return false;
+}
+
+bool IsTranslatableTagCommand(std::string_view cmd) noexcept {
+    return cmd == "ch" || cmd == "emb" || cmd == "glink" || cmd == "ptext" ||
+           cmd == "button" || cmd == "link";
+}
+
 bool IsEndScriptLine(std::string_view trimmed_left) {
     if(trimmed_left.empty()) return false;
     if(trimmed_left[0] == '@') {
@@ -313,7 +534,7 @@ bool NeedsQuotesInKagAttr(std::string_view val) noexcept {
     if(val[0] == '&' || val[0] == '%') return true;
     for(char c : val) {
         if(IsAsciiWhitespace(c) || c == '"' || c == '\'' || c == '`' ||
-           c == '[' || c == ']') {
+           c == '[' || c == ']' || c == '=') {
             return true;
         }
     }
@@ -324,6 +545,104 @@ bool IsWhitespaceOnly(std::string_view sv) noexcept {
     std::string_view prefix, core, suffix;
     SplitTrimWhitespace(sv, prefix, core, suffix);
     return core.empty();
+}
+
+bool IsWhitespaceOrContinuationOnly(std::string_view sv) noexcept {
+    std::string_view prefix, core, suffix;
+    SplitTrimWhitespace(sv, prefix, core, suffix);
+    return core.empty() || core == "\\";
+}
+
+bool EndsWithTrailingControlTag(std::string_view text) {
+    const auto segments = TokenizeKagLine(text);
+    std::size_t limit = segments.size();
+    if(limit > 0 && !segments[limit - 1].is_tag &&
+       IsWhitespaceOnly(
+           text.substr(segments[limit - 1].start, segments[limit - 1].len))) {
+        --limit;
+    }
+    if(limit == 0 || !segments[limit - 1].is_tag) return false;
+    return IsTrailingControlTag(
+        text.substr(segments[limit - 1].start, segments[limit - 1].len));
+}
+
+std::size_t CountTranslatableTagAttrs(std::string_view body) {
+    std::size_t pos = 0;
+    const std::string cmd = ParseAtCommandName(body, pos);
+    if(!IsTranslatableTagCommand(cmd)) return 0;
+
+    std::size_t count = 0;
+    while(pos < body.size()) {
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size()) break;
+        if(body[pos] == '*') {
+            ++pos;
+            continue;
+        }
+        const std::size_t name_start = pos;
+        while(pos < body.size() && !IsAsciiSpaceOrTab(body[pos]) &&
+              body[pos] != '=') {
+            ++pos;
+        }
+        const std::size_t name_end = pos;
+        std::string attr_name;
+        attr_name.reserve(name_end - name_start);
+        for(std::size_t i = name_start; i < name_end; ++i) {
+            attr_name.push_back(AsciiLower(body[i]));
+        }
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size() || body[pos] != '=') continue;
+        ++pos;
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size()) break;
+
+        bool is_expr_or_macro = false;
+        if(body[pos] == '&' || body[pos] == '%') {
+            is_expr_or_macro = true;
+            ++pos;
+            if(pos >= body.size()) break;
+        }
+
+        std::size_t val_start = pos;
+        std::size_t val_end = pos;
+        if(body[pos] == '"' || body[pos] == '\'') {
+            const char quote = body[pos];
+            ++pos;
+            val_start = pos;
+            while(pos < body.size() && body[pos] != quote) {
+                if(body[pos] == '`' && pos + 1 < body.size()) {
+                    pos += 2;
+                    continue;
+                }
+                ++pos;
+            }
+            if(pos >= body.size()) break;
+            val_end = pos;
+            ++pos;
+        } else {
+            val_start = pos;
+            while(pos < body.size() && !IsAsciiSpaceOrTab(body[pos])) {
+                if(body[pos] == '`' && pos + 1 < body.size()) {
+                    pos += 2;
+                    continue;
+                }
+                ++pos;
+            }
+            val_end = pos;
+        }
+
+        if(is_expr_or_macro || !IsTranslatableTagAttr(cmd, attr_name) ||
+           val_end <= val_start) {
+            continue;
+        }
+        const std::string_view raw_val =
+            body.substr(val_start, val_end - val_start);
+        if(!raw_val.empty() && (raw_val[0] == '&' || raw_val[0] == '%')) {
+            continue;
+        }
+        ++count;
+    }
+    return count;
 }
 
 } // namespace
@@ -337,14 +656,33 @@ void TextHookTable::Clear() {
     translated_outputs_.clear();
 }
 
-bool TextHookTable::Load(const std::uint8_t *data, std::size_t size) {
+bool TextHookTable::Load(const std::uint8_t *data, std::size_t size,
+                         std::string *error) {
     Clear();
-    if(!data || size < 16u || size > kMaxPayloadBytes) return false;
-    if(std::memcmp(data, kMagic, sizeof(kMagic)) != 0) return false;
+    if(error) error->clear();
+
+    auto fail = [&](std::string msg) -> bool {
+        Clear();
+        if(error) *error = std::move(msg);
+        return false;
+    };
+
+    if(size < 16u || size > kMaxPayloadBytes) {
+        return fail("RTXTTHK1 payload size " + std::to_string(size) +
+                    " is out of bounds");
+    }
+    if(!data) {
+        return fail("RTXTTHK1 payload data pointer is null");
+    }
+    if(std::memcmp(data, kMagic, sizeof(kMagic)) != 0) {
+        return fail("RTXTTHK1 has invalid magic");
+    }
 
     const std::uint32_t version = ReadU32LE(data + 8);
     const std::uint32_t flags = ReadU32LE(data + 12);
-    if(version != kFormatVersion) return false;
+    if(version != kFormatVersion) {
+        return fail("RTXTTHK1 unsupported version " + std::to_string(version));
+    }
 
     std::size_t offset = 16u;
     std::unordered_map<std::string, std::string> speakers;
@@ -352,34 +690,73 @@ bool TextHookTable::Load(const std::uint8_t *data, std::size_t size) {
     std::unordered_map<std::string, std::string> by_text;
 
     auto readSection =
-        [&](std::unordered_map<std::string, std::string> &target) -> bool {
-        if(size - offset < 4u) return false;
+        [&](const char *section_name,
+            std::unordered_map<std::string, std::string> &target) -> bool {
+        if(size - offset < 4u) {
+            return fail(std::string("RTXTTHK1 truncated reading ") +
+                        section_name + " count");
+        }
         const std::uint32_t count = ReadU32LE(data + offset);
         offset += 4u;
-        if(count > kMaxSectionEntries) return false;
+        if(count > kMaxSectionEntries) {
+            return fail(std::string("RTXTTHK1 ") + section_name +
+                        " entry count " + std::to_string(count) +
+                        " exceeds limit");
+        }
         if(static_cast<std::size_t>(count) > (size - offset) / 8u) {
-            return false;
+            return fail(std::string("RTXTTHK1 truncated reading ") +
+                        section_name + " entries");
         }
         target.reserve(count);
         for(std::uint32_t i = 0; i < count; ++i) {
-            if(size - offset < 4u) return false;
+            if(size - offset < 4u) {
+                return fail(std::string("RTXTTHK1 truncated reading ") +
+                            section_name + "[" + std::to_string(i) +
+                            "] key length");
+            }
             const std::uint32_t key_len = ReadU32LE(data + offset);
             offset += 4u;
-            if(key_len > kMaxStringBytes || size - offset < key_len) {
-                return false;
+            if(key_len > kMaxStringBytes) {
+                return fail(std::string("RTXTTHK1 ") + section_name + "[" +
+                            std::to_string(i) + "] key length " +
+                            std::to_string(key_len) + " exceeds limit");
             }
-            std::string key(reinterpret_cast<const char *>(data + offset),
-                            key_len);
+            if(size - offset < key_len) {
+                return fail(std::string("RTXTTHK1 truncated reading ") +
+                            section_name + "[" + std::to_string(i) + "] key");
+            }
+            const std::string_view key_sv(
+                reinterpret_cast<const char *>(data + offset), key_len);
+            if(!IsValidUtf8(key_sv)) {
+                return fail(std::string("RTXTTHK1 ") + section_name + "[" +
+                            std::to_string(i) + "] key is invalid UTF-8");
+            }
+            std::string key(key_sv);
             offset += key_len;
 
-            if(size - offset < 4u) return false;
+            if(size - offset < 4u) {
+                return fail(std::string("RTXTTHK1 truncated reading ") +
+                            section_name + "[" + std::to_string(i) +
+                            "] value length");
+            }
             const std::uint32_t val_len = ReadU32LE(data + offset);
             offset += 4u;
-            if(val_len > kMaxStringBytes || size - offset < val_len) {
-                return false;
+            if(val_len > kMaxStringBytes) {
+                return fail(std::string("RTXTTHK1 ") + section_name + "[" +
+                            std::to_string(i) + "] value length " +
+                            std::to_string(val_len) + " exceeds limit");
             }
-            std::string val(reinterpret_cast<const char *>(data + offset),
-                            val_len);
+            if(size - offset < val_len) {
+                return fail(std::string("RTXTTHK1 truncated reading ") +
+                            section_name + "[" + std::to_string(i) + "] value");
+            }
+            const std::string_view val_sv(
+                reinterpret_cast<const char *>(data + offset), val_len);
+            if(!IsValidUtf8(val_sv)) {
+                return fail(std::string("RTXTTHK1 ") + section_name + "[" +
+                            std::to_string(i) + "] value is invalid UTF-8");
+            }
+            std::string val(val_sv);
             offset += val_len;
 
             if(!key.empty()) {
@@ -389,14 +766,13 @@ bool TextHookTable::Load(const std::uint8_t *data, std::size_t size) {
         return true;
     };
 
-    if(!readSection(speakers) || !readSection(by_id) ||
-       !readSection(by_text)) {
-        Clear();
+    if(!readSection("speakers", speakers) || !readSection("by_id", by_id) ||
+       !readSection("by_text", by_text)) {
         return false;
     }
     if(offset != size) {
-        Clear();
-        return false;
+        return fail("RTXTTHK1 has " + std::to_string(size - offset) +
+                    " trailing bytes");
     }
 
     speakers_.swap(speakers);
@@ -603,54 +979,95 @@ bool TextHookTable::ResolveDrawText(std::string_view utf8, std::string &out) {
     return true;
 }
 
-bool TextHookTable::RewriteAtCommandLine(std::string_view line,
-                                         std::string &out) {
-    std::size_t pos = 0;
-    while(pos < line.size() && IsAsciiSpaceOrTab(line[pos])) ++pos;
-    if(pos >= line.size() || line[pos] != '@') return false;
-    ++pos;
+bool TextHookTable::ResolveLineById(
+    const std::vector<std::string> &script_candidates, std::size_t line_no,
+    std::string &out) const {
+    if(!active_ || by_id_.empty() || script_candidates.empty() ||
+       line_no == 0) {
+        return false;
+    }
+    const std::string line_str = std::to_string(line_no);
+    std::string key;
+    for(const std::string &cand : script_candidates) {
+        key.clear();
+        key.reserve(cand.size() + 1 + line_str.size());
+        key.append(cand);
+        key.push_back('\0');
+        key.append(line_str);
+        if(FindInMap(by_id_, key, out)) return true;
+    }
+    return false;
+}
 
+bool TextHookTable::ResolveOccurrenceById(
+    const std::vector<std::string> &script_candidates, std::size_t line_no,
+    std::size_t occurrence, bool allow_plain_line_id, std::string &out) const {
+    if(!active_ || by_id_.empty() || script_candidates.empty() ||
+       line_no == 0 || occurrence == 0) {
+        return false;
+    }
+    const std::string suffix =
+        std::to_string(line_no) + ":" + std::to_string(occurrence);
+    std::string key;
+    for(const std::string &cand : script_candidates) {
+        key.clear();
+        key.reserve(cand.size() + 1 + suffix.size());
+        key.append(cand);
+        key.push_back('\0');
+        key.append(suffix);
+        if(FindInMap(by_id_, key, out)) return true;
+    }
+    if(allow_plain_line_id && occurrence == 1) {
+        return ResolveLineById(script_candidates, line_no, out);
+    }
+    return false;
+}
+
+bool TextHookTable::RewriteKagTagBody(
+    std::string_view body, std::string &out,
+    const std::vector<std::string> &script_candidates, std::size_t line_no,
+    std::size_t &occurrence_counter, bool allow_plain_line_id) {
     std::size_t after_cmd = 0;
-    const std::string cmd = ParseAtCommandName(line.substr(pos), after_cmd);
-    if(cmd != "ch" && cmd != "emb" && cmd != "glink") return false;
+    const std::string cmd = ParseAtCommandName(body, after_cmd);
+    if(!IsTranslatableTagCommand(cmd)) return false;
 
-    pos += after_cmd;
+    std::size_t pos = after_cmd;
     bool modified = false;
     std::string rebuilt;
     std::size_t copy_from = 0;
 
-    while(pos < line.size()) {
-        while(pos < line.size() && IsAsciiSpaceOrTab(line[pos])) ++pos;
-        if(pos >= line.size()) break;
+    while(pos < body.size()) {
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size()) break;
 
-        if(line[pos] == '*') {
+        if(body[pos] == '*') {
             ++pos;
             continue;
         }
 
         const std::size_t name_start = pos;
-        while(pos < line.size() && !IsAsciiSpaceOrTab(line[pos]) &&
-              line[pos] != '=') {
+        while(pos < body.size() && !IsAsciiSpaceOrTab(body[pos]) &&
+              body[pos] != '=') {
             ++pos;
         }
         const std::size_t name_end = pos;
         std::string attr_name;
         attr_name.reserve(name_end - name_start);
         for(std::size_t i = name_start; i < name_end; ++i) {
-            attr_name.push_back(AsciiLower(line[i]));
+            attr_name.push_back(AsciiLower(body[i]));
         }
 
-        while(pos < line.size() && IsAsciiSpaceOrTab(line[pos])) ++pos;
-        if(pos >= line.size() || line[pos] != '=') continue;
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size() || body[pos] != '=') continue;
         ++pos; // consume '='
-        while(pos < line.size() && IsAsciiSpaceOrTab(line[pos])) ++pos;
-        if(pos >= line.size()) break;
+        while(pos < body.size() && IsAsciiSpaceOrTab(body[pos])) ++pos;
+        if(pos >= body.size()) break;
 
         bool is_expr_or_macro = false;
-        if(line[pos] == '&' || line[pos] == '%') {
+        if(body[pos] == '&' || body[pos] == '%') {
             is_expr_or_macro = true;
             ++pos;
-            if(pos >= line.size()) break;
+            if(pos >= body.size()) break;
         }
 
         const std::size_t token_start = pos;
@@ -659,25 +1076,25 @@ bool TextHookTable::RewriteAtCommandLine(std::string_view line,
         std::size_t val_end = pos;
         std::size_t token_end = pos;
 
-        if(line[pos] == '"' || line[pos] == '\'') {
-            quote = line[pos];
+        if(body[pos] == '"' || body[pos] == '\'') {
+            quote = body[pos];
             ++pos;
             val_start = pos;
-            while(pos < line.size() && line[pos] != quote) {
-                if(line[pos] == '`' && pos + 1 < line.size()) {
+            while(pos < body.size() && body[pos] != quote) {
+                if(body[pos] == '`' && pos + 1 < body.size()) {
                     pos += 2;
                     continue;
                 }
                 ++pos;
             }
-            if(pos >= line.size()) break; // unclosed quote, do not rewrite
+            if(pos >= body.size()) break; // unclosed quote, do not rewrite
             val_end = pos;
             ++pos; // consume closing quote
             token_end = pos;
         } else {
             val_start = pos;
-            while(pos < line.size() && !IsAsciiSpaceOrTab(line[pos])) {
-                if(line[pos] == '`' && pos + 1 < line.size()) {
+            while(pos < body.size() && !IsAsciiSpaceOrTab(body[pos])) {
+                if(body[pos] == '`' && pos + 1 < body.size()) {
                     pos += 2;
                     continue;
                 }
@@ -687,31 +1104,54 @@ bool TextHookTable::RewriteAtCommandLine(std::string_view line,
             token_end = pos;
         }
 
-        if(is_expr_or_macro || attr_name != "text" || val_end <= val_start) {
+        if(is_expr_or_macro || !IsTranslatableTagAttr(cmd, attr_name) ||
+           val_end <= val_start) {
             continue;
         }
         const std::string_view raw_val =
-            line.substr(val_start, val_end - val_start);
+            body.substr(val_start, val_end - val_start);
         if(!raw_val.empty() && (raw_val[0] == '&' || raw_val[0] == '%')) {
             continue;
         }
 
+        ++occurrence_counter;
         const std::string unescaped = UnescapeKagAttrValue(raw_val);
         std::string translated;
-        if(!FindInMap(by_text_, unescaped, translated) ||
-           translated == unescaped) {
+        bool resolved = ResolveOccurrenceById(
+            script_candidates, line_no, occurrence_counter,
+            allow_plain_line_id, translated);
+        if(!resolved) {
+            resolved = FindInMap(by_text_, unescaped, translated);
+            if(!resolved) {
+                std::string_view prefix, core, suffix;
+                SplitTrimWhitespace(unescaped, prefix, core, suffix);
+                std::string trimmed_translated;
+                if(!core.empty() && core.size() != unescaped.size() &&
+                   FindInMap(by_text_, core, trimmed_translated)) {
+                    translated.clear();
+                    translated.reserve(prefix.size() +
+                                       trimmed_translated.size() +
+                                       suffix.size());
+                    translated.append(prefix);
+                    translated.append(trimmed_translated);
+                    translated.append(suffix);
+                    resolved = true;
+                }
+            }
+        }
+        if(!resolved || translated == unescaped) {
             continue;
         }
 
         if(!modified) {
-            rebuilt.reserve(line.size() + translated.size());
+            rebuilt.reserve(body.size() + translated.size());
         }
         if(quote != 0) {
-            rebuilt.append(line.substr(copy_from, val_start - copy_from));
+            rebuilt.append(body.substr(copy_from, val_start - copy_from));
             rebuilt.append(EscapeKagQuotedValue(translated, quote));
             copy_from = val_end;
         } else {
-            rebuilt.append(line.substr(copy_from, token_start - copy_from));
+            rebuilt.append(body.substr(copy_from, token_start - copy_from));
             if(NeedsQuotesInKagAttr(translated)) {
                 rebuilt.push_back('"');
                 rebuilt.append(EscapeKagQuotedValue(translated, '"'));
@@ -726,13 +1166,39 @@ bool TextHookTable::RewriteAtCommandLine(std::string_view line,
     }
 
     if(!modified) return false;
-    rebuilt.append(line.substr(copy_from));
+    rebuilt.append(body.substr(copy_from));
     out = std::move(rebuilt);
     return true;
 }
 
-bool TextHookTable::RewriteSpeakerLine(std::string_view line,
-                                       std::string &out) {
+bool TextHookTable::RewriteAtCommandLine(
+    std::string_view line, std::string &out,
+    const std::vector<std::string> &script_candidates, std::size_t line_no) {
+    std::size_t pos = 0;
+    while(pos < line.size() && IsAsciiSpaceOrTab(line[pos])) ++pos;
+    if(pos >= line.size() || line[pos] != '@') return false;
+    ++pos;
+
+    const std::string_view body = line.substr(pos);
+    const std::size_t total_attrs = CountTranslatableTagAttrs(body);
+    if(total_attrs == 0) return false;
+
+    std::size_t occurrence = 0;
+    std::string rewritten_body;
+    if(!RewriteKagTagBody(body, rewritten_body, script_candidates, line_no,
+                          occurrence, total_attrs == 1)) {
+        return false;
+    }
+    out.clear();
+    out.reserve(pos + rewritten_body.size());
+    out.append(line.substr(0, pos));
+    out.append(rewritten_body);
+    return true;
+}
+
+bool TextHookTable::RewriteSpeakerLine(
+    std::string_view line, std::string &out,
+    const std::vector<std::string> &script_candidates, std::size_t line_no) {
     std::size_t indent = 0;
     while(indent < line.size() && IsAsciiSpaceOrTab(line[indent])) ++indent;
     if(indent >= line.size() || line[indent] != '#') return false;
@@ -750,7 +1216,12 @@ bool TextHookTable::RewriteSpeakerLine(std::string_view line,
     if(speaker.empty()) return false;
 
     std::string translated;
-    if(!ResolveSpeaker(speaker, translated) || translated == speaker) {
+    if(!ResolveLineById(script_candidates, line_no, translated)) {
+        if(!ResolveSpeaker(speaker, translated)) {
+            return false;
+        }
+    }
+    if(translated == speaker) {
         return false;
     }
 
@@ -763,8 +1234,9 @@ bool TextHookTable::RewriteSpeakerLine(std::string_view line,
     return true;
 }
 
-bool TextHookTable::RewriteDialogueLine(std::string_view line, std::string &out,
-                                        bool &in_iscript, bool &in_macro) {
+bool TextHookTable::RewriteDialogueLine(
+    std::string_view line, std::string &out, bool &in_iscript, bool &in_macro,
+    const std::vector<std::string> &script_candidates, std::size_t line_no) {
     const auto segments = TokenizeKagLine(line);
 
     // Check if any tag on this line controls [iscript]/[macro] blocks.
@@ -807,20 +1279,13 @@ bool TextHookTable::RewriteDialogueLine(std::string_view line, std::string &out,
         return false;
     }
 
-    // Step 1a: Exact full-line match (handles tag-preserving translations).
-    std::string translated;
-    if(ResolveText(line, translated) && translated != line) {
-        RecordTranslatedOutput(translated);
-        out = std::move(translated);
-        return true;
-    }
-
-    // Step 1b: Peel trailing control tags ([l]/[p]/[r]/[lr]/[er]/[cm]) and try
-    // matching the remaining body (both with and without leading tags).
+    // Ignore trailing whitespace or KAG line continuation ('\') when locating
+    // the dialogue body vs tag-only lines like `[button ... hint=...]\`.
     std::size_t trailing_limit = segments.size();
     if(trailing_limit > 0 && !segments[trailing_limit - 1].is_tag &&
-       IsWhitespaceOnly(line.substr(segments[trailing_limit - 1].start,
-                                    segments[trailing_limit - 1].len))) {
+       IsWhitespaceOrContinuationOnly(
+           line.substr(segments[trailing_limit - 1].start,
+                       segments[trailing_limit - 1].len))) {
         --trailing_limit;
     }
 
@@ -831,32 +1296,135 @@ bool TextHookTable::RewriteDialogueLine(std::string_view line, std::string &out,
                                         segments[first_plain_idx].len)))) {
         ++first_plain_idx;
     }
+    const bool has_plain_text = (first_plain_idx < trailing_limit);
 
-    // Try peeling one or more trailing control tags from right to left.
-    std::size_t cut = trailing_limit;
-    while(cut > 0 && segments[cut - 1].is_tag &&
-          IsTrailingControlTag(
-              line.substr(segments[cut - 1].start, segments[cut - 1].len))) {
-        --cut;
-        if(cut == 0) break;
-        const std::size_t body_end =
-            segments[cut - 1].start + segments[cut - 1].len;
-        const std::string_view body = line.substr(0, body_end);
-        const std::string_view suffix = line.substr(body_end);
-        if(ResolveText(body, translated) && translated != body) {
+    // Step 0 (by_id first) & Step 1a/1b only apply to lines with plain
+    // dialogue text; tag-only lines (e.g. [glink text=...], [ch text=...],
+    // [button hint=...]) go directly to Step 2 attribute rewriting so KAG tags
+    // are never clobbered by raw text.
+    std::string translated;
+    if(has_plain_text) {
+        // Step 0: Script-qualified by_id lookup for this 1-based line number.
+        if(ResolveLineById(script_candidates, line_no, translated)) {
+            std::size_t cut = trailing_limit;
+            while(cut > first_plain_idx && segments[cut - 1].is_tag) {
+                const std::string_view tag_sv =
+                    line.substr(segments[cut - 1].start, segments[cut - 1].len);
+                if(IsTrailingControlTag(tag_sv) ||
+                   (first_plain_idx > 0 && IsClosingInlineTag(tag_sv))) {
+                    --cut;
+                } else {
+                    break;
+                }
+            }
+            const std::size_t lead_end =
+                (first_plain_idx > 0) ? segments[first_plain_idx].start : 0;
+            const std::size_t tail_start =
+                (cut > 0) ? (segments[cut - 1].start + segments[cut - 1].len)
+                          : 0;
+            const std::string_view lead = line.substr(0, lead_end);
+            const std::string_view tail = line.substr(tail_start);
+
+            const bool keep_lead =
+                !lead.empty() &&
+                (translated.empty() || translated.front() != '[');
+            const bool keep_tail =
+                !tail.empty() && !EndsWithTrailingControlTag(translated);
+
+            std::string rebuilt;
+            rebuilt.reserve((keep_lead ? lead.size() : 0) + translated.size() +
+                            (keep_tail ? tail.size() : 0));
+            if(keep_lead) rebuilt.append(lead);
+            rebuilt.append(translated);
+            if(keep_tail) rebuilt.append(tail);
+
             RecordTranslatedOutput(translated);
-            out.clear();
-            out.reserve(translated.size() + suffix.size());
-            out.append(translated);
-            out.append(suffix);
+            if(rebuilt == line) return false;
+            RecordTranslatedOutput(rebuilt);
+            out = std::move(rebuilt);
             return true;
         }
-        if(first_plain_idx > 0 && first_plain_idx < cut) {
+
+        // Step 1a: Exact full-line match (handles tag-preserving translations).
+        if(ResolveText(line, translated) && translated != line) {
+            RecordTranslatedOutput(translated);
+            out = std::move(translated);
+            return true;
+        }
+
+        // Helper to rewrite any translatable bracket tags inside a preserved
+        // leading prefix (e.g. [ch text="..."] before dialogue text).
+        auto rewriteLeadTags = [&](std::size_t count) -> std::string {
+            std::string prefix;
+            std::size_t occ = 0;
+            for(std::size_t k = 0; k < count; ++k) {
+                const std::string_view sl =
+                    line.substr(segments[k].start, segments[k].len);
+                if(segments[k].is_tag && sl.size() >= 2) {
+                    std::string tag_out;
+                    if(RewriteKagTagBody(sl.substr(1, sl.size() - 2), tag_out,
+                                         script_candidates, line_no, occ,
+                                         false)) {
+                        prefix.push_back('[');
+                        prefix.append(tag_out);
+                        prefix.push_back(']');
+                        continue;
+                    }
+                }
+                prefix.append(sl);
+            }
+            return prefix;
+        };
+
+        // Step 1b: Peel trailing control tags ([l]/[p]/[r]/[lr]/[er]/[cm]) and
+        // try matching the remaining body (both with and without leading tags).
+        std::size_t cut = trailing_limit;
+        while(cut > 0 && segments[cut - 1].is_tag &&
+              IsTrailingControlTag(line.substr(segments[cut - 1].start,
+                                               segments[cut - 1].len))) {
+            --cut;
+            if(cut == 0) break;
+            const std::size_t body_end =
+                segments[cut - 1].start + segments[cut - 1].len;
+            const std::string_view body = line.substr(0, body_end);
+            const std::string_view suffix = line.substr(body_end);
+            if(ResolveText(body, translated) && translated != body) {
+                RecordTranslatedOutput(translated);
+                out.clear();
+                out.reserve(translated.size() + suffix.size());
+                out.append(translated);
+                out.append(suffix);
+                return true;
+            }
+            if(first_plain_idx > 0 && first_plain_idx < cut) {
+                const std::size_t mid_start = segments[first_plain_idx].start;
+                const std::string_view mid =
+                    line.substr(mid_start, body_end - mid_start);
+                if(ResolveText(mid, translated) && translated != mid) {
+                    const std::string lead = rewriteLeadTags(first_plain_idx);
+                    RecordTranslatedOutput(translated);
+                    out.clear();
+                    out.reserve(lead.size() + translated.size() + suffix.size());
+                    out.append(lead);
+                    out.append(translated);
+                    out.append(suffix);
+                    return true;
+                }
+            }
+        }
+
+        // Also try leading-tag stripped body without trailing control tags if
+        // there are multiple segments (e.g. [voice storage="v1"]おはよう[r]世界).
+        if(first_plain_idx > 0 && first_plain_idx < trailing_limit) {
             const std::size_t mid_start = segments[first_plain_idx].start;
-            const std::string_view lead = line.substr(0, mid_start);
+            const std::size_t body_end =
+                segments[trailing_limit - 1].start +
+                segments[trailing_limit - 1].len;
             const std::string_view mid =
                 line.substr(mid_start, body_end - mid_start);
+            const std::string_view suffix = line.substr(body_end);
             if(ResolveText(mid, translated) && translated != mid) {
+                const std::string lead = rewriteLeadTags(first_plain_idx);
                 RecordTranslatedOutput(translated);
                 out.clear();
                 out.reserve(lead.size() + translated.size() + suffix.size());
@@ -868,35 +1436,45 @@ bool TextHookTable::RewriteDialogueLine(std::string_view line, std::string &out,
         }
     }
 
-    // Also try leading-tag stripped body without trailing control tags if
-    // there are multiple segments (e.g. [voice storage="v1"]おはよう[r]世界).
-    if(first_plain_idx > 0 && first_plain_idx < trailing_limit) {
-        const std::size_t mid_start = segments[first_plain_idx].start;
-        const std::size_t body_end =
-            segments[trailing_limit - 1].start + segments[trailing_limit - 1].len;
-        const std::string_view lead = line.substr(0, mid_start);
-        const std::string_view mid =
-            line.substr(mid_start, body_end - mid_start);
-        const std::string_view suffix = line.substr(body_end);
-        if(ResolveText(mid, translated) && translated != mid) {
-            RecordTranslatedOutput(translated);
-            out.clear();
-            out.reserve(lead.size() + translated.size() + suffix.size());
-            out.append(lead);
-            out.append(translated);
-            out.append(suffix);
-            return true;
+    // Step 2: Rewrite translatable bracket tag attributes ([glink text=...],
+    // [ch text=...], [emb text=...], [ptext text=...], [button hint=...],
+    // [link hint=...]) and translate each non-empty plain text run while
+    // keeping non-target tags (including [ruby text="..."]) intact.
+    std::size_t total_tag_attrs = 0;
+    if(!has_plain_text) {
+        for(const auto &seg : segments) {
+            if(!seg.is_tag || seg.len < 3) continue;
+            total_tag_attrs +=
+                CountTranslatableTagAttrs(line.substr(seg.start + 1, seg.len - 2));
         }
     }
+    const bool allow_plain_line_id = !has_plain_text && (total_tag_attrs == 1);
 
-    // Step 2: Translate each non-empty plain text run while keeping all [...]
-    // tags (including [ruby text="..."] and [link ...]) intact.
     bool modified = false;
+    std::size_t tag_occurrence = 0;
     std::string rebuilt;
     rebuilt.reserve(line.size());
-    for(const auto &seg : segments) {
+    for(std::size_t idx = 0; idx < segments.size(); ++idx) {
+        const auto &seg = segments[idx];
         const std::string_view slice = line.substr(seg.start, seg.len);
-        if(seg.is_tag || slice.empty()) {
+        if(slice.empty()) continue;
+        if(seg.is_tag) {
+            if(slice.size() >= 3) {
+                std::string rewritten_body;
+                if(RewriteKagTagBody(slice.substr(1, slice.size() - 2),
+                                     rewritten_body, script_candidates, line_no,
+                                     tag_occurrence, allow_plain_line_id)) {
+                    rebuilt.push_back('[');
+                    rebuilt.append(rewritten_body);
+                    rebuilt.push_back(']');
+                    modified = true;
+                    continue;
+                }
+            }
+            rebuilt.append(slice);
+            continue;
+        }
+        if(idx >= trailing_limit && IsWhitespaceOrContinuationOnly(slice)) {
             rebuilt.append(slice);
             continue;
         }
@@ -915,11 +1493,16 @@ bool TextHookTable::RewriteDialogueLine(std::string_view line, std::string &out,
 }
 
 bool TextHookTable::RewriteKagScenario(std::string_view utf8_content,
-                                       std::string &out) {
+                                       std::string &out,
+                                       std::string_view script_path) {
     if(!HasTextMappings() || utf8_content.empty()) {
         out.assign(utf8_content.data(), utf8_content.size());
         return false;
     }
+
+    const std::vector<std::string> script_candidates =
+        by_id_.empty() ? std::vector<std::string>{}
+                       : BuildScriptPathCandidates(script_path);
 
     out.clear();
     out.reserve(utf8_content.size());
@@ -927,9 +1510,11 @@ bool TextHookTable::RewriteKagScenario(std::string_view utf8_content,
     bool changed = false;
     bool in_iscript = false;
     bool in_macro = false;
+    std::size_t line_no = 0;
 
     std::size_t pos = 0;
     while(pos < utf8_content.size()) {
+        ++line_no;
         std::size_t eol = pos;
         while(eol < utf8_content.size() && utf8_content[eol] != '\n' &&
               utf8_content[eol] != '\r') {
@@ -1023,7 +1608,8 @@ bool TextHookTable::RewriteKagScenario(std::string_view utf8_content,
                 continue;
             }
             std::string rewritten;
-            if(RewriteAtCommandLine(line, rewritten)) {
+            if(RewriteAtCommandLine(line, rewritten, script_candidates,
+                                    line_no)) {
                 out.append(rewritten);
                 changed = true;
             } else {
@@ -1035,7 +1621,8 @@ bool TextHookTable::RewriteKagScenario(std::string_view utf8_content,
 
         if(trimmed[0] == '#') {
             std::string rewritten;
-            if(RewriteSpeakerLine(line, rewritten)) {
+            if(RewriteSpeakerLine(line, rewritten, script_candidates,
+                                  line_no)) {
                 out.append(rewritten);
                 changed = true;
             } else {
@@ -1046,7 +1633,8 @@ bool TextHookTable::RewriteKagScenario(std::string_view utf8_content,
         }
 
         std::string rewritten;
-        if(RewriteDialogueLine(line, rewritten, in_iscript, in_macro)) {
+        if(RewriteDialogueLine(line, rewritten, in_iscript, in_macro,
+                               script_candidates, line_no)) {
             out.append(rewritten);
             changed = true;
         } else {
@@ -1210,54 +1798,201 @@ bool IsUnderDataPath(std::string_view normalized_path,
 
 #ifdef __EMSCRIPTEN__
 
-// Explicit Web boundary: reads optional pre-validated RTXTTHK1 translation
-// table bytes from Module['_textHookBytes'] supplied by the browser host.
-EM_JS(int, krkr2_web_text_hook_byte_length, (), {
-    var raw = (typeof Module !== 'undefined') ? Module['_textHookBytes'] : null;
-    if (!raw || typeof raw.byteLength !== 'number') return 0;
-    if (raw instanceof Uint8Array || ArrayBuffer.isView(raw)) {
-        if (raw.byteLength < 0 || raw.byteLength > 67108864) return -1;
-        return raw.byteLength | 0;
+// Explicit Web boundary: reads optional RTXTTHK1 translation table bytes from
+// Module['_textHookBytes'] supplied by the browser host. Accepts both
+// ArrayBufferView (Uint8Array, typed arrays, DataView respecting byteOffset &
+// byteLength) and cross-realm bare ArrayBuffer. Distinguishes null/undefined
+// (absent) from invalid JS types or out-of-bounds buffers (strict fail-fast).
+// Return codes for krkr2_web_text_hook_poll:
+//   0 = unchanged since last poll (when force_reload == 0)
+//   1 = absent (null / undefined)
+//   2 = valid ArrayBufferView or ArrayBuffer ready to copy
+//  -1 = invalid non-null JS type
+//  -2 = byteLength <= 0 or > 64 MiB
+EM_JS(int, krkr2_web_text_hook_poll, (int force_reload), {
+    if (typeof Module === 'undefined') return 1;
+    var raw = Module['_textHookBytes'];
+    var state = Module['__krkr2TextHookState'];
+    if (!state) {
+        state = { initialized: false, lastRaw: undefined };
+        Module['__krkr2TextHookState'] = state;
     }
-    return 0;
+    if (!force_reload && state.initialized && raw === state.lastRaw) {
+        return 0;
+    }
+    state.initialized = true;
+    state.lastRaw = raw;
+    if (raw === null || raw === undefined) return 1;
+    var tag = Object.prototype.toString.call(raw);
+    var isBuf = (typeof ArrayBuffer !== 'undefined' && raw instanceof ArrayBuffer) ||
+                tag === '[object ArrayBuffer]';
+    var isView = false;
+    if (!isBuf && typeof raw === 'object') {
+        isView = ArrayBuffer.isView(raw) ||
+            (typeof raw.byteLength === 'number' &&
+             typeof raw.byteOffset === 'number' &&
+             raw.buffer !== null && typeof raw.buffer === 'object' &&
+             ((typeof ArrayBuffer !== 'undefined' && raw.buffer instanceof ArrayBuffer) ||
+              Object.prototype.toString.call(raw.buffer) === '[object ArrayBuffer]'));
+    }
+    if (!isBuf && !isView) return -1;
+    var len = -1;
+    try {
+        len = raw.byteLength;
+    } catch (e) {
+        return -1;
+    }
+    if (typeof len !== 'number' || !isFinite(len) || len <= 0 || len > 67108864) {
+        return -2;
+    }
+    return 2;
+});
+
+EM_JS(int, krkr2_web_text_hook_byte_length, (), {
+    if (typeof Module === 'undefined') return 0;
+    var raw = Module['_textHookBytes'];
+    if (raw === null || raw === undefined) return 0;
+    var tag = Object.prototype.toString.call(raw);
+    var isBuf = (typeof ArrayBuffer !== 'undefined' && raw instanceof ArrayBuffer) ||
+                tag === '[object ArrayBuffer]';
+    var isView = !isBuf && typeof raw === 'object' && (
+        ArrayBuffer.isView(raw) ||
+        (typeof raw.byteLength === 'number' &&
+         typeof raw.byteOffset === 'number' &&
+         raw.buffer !== null && typeof raw.buffer === 'object' &&
+         ((typeof ArrayBuffer !== 'undefined' && raw.buffer instanceof ArrayBuffer) ||
+          Object.prototype.toString.call(raw.buffer) === '[object ArrayBuffer]'))
+    );
+    if (!isBuf && !isView) return -1;
+    var len = -1;
+    try {
+        len = raw.byteLength;
+    } catch (e) {
+        return -1;
+    }
+    if (typeof len !== 'number' || !isFinite(len) || len <= 0 || len > 67108864) {
+        return -1;
+    }
+    return len | 0;
 });
 
 EM_JS(int, krkr2_web_text_hook_copy_bytes, (unsigned char *dst, int capacity), {
-    var raw = (typeof Module !== 'undefined') ? Module['_textHookBytes'] : null;
-    if (!raw || typeof raw.byteLength !== 'number') return 0;
-    var view = (raw instanceof Uint8Array)
-        ? raw
-        : (ArrayBuffer.isView(raw)
-            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-            : null);
-    if (!view || view.byteLength <= 0 || view.byteLength > capacity) return 0;
+    if (typeof Module === 'undefined') return -1;
+    var raw = Module['_textHookBytes'];
+    if (raw === null || raw === undefined) return -1;
+    var tag = Object.prototype.toString.call(raw);
+    var isBuf = (typeof ArrayBuffer !== 'undefined' && raw instanceof ArrayBuffer) ||
+                tag === '[object ArrayBuffer]';
+    var view = null;
+    try {
+        if (isBuf) {
+            view = new Uint8Array(raw);
+        } else if (typeof raw === 'object' && (
+            ArrayBuffer.isView(raw) ||
+            (typeof raw.byteLength === 'number' &&
+             typeof raw.byteOffset === 'number' &&
+             raw.buffer !== null && typeof raw.buffer === 'object' &&
+             ((typeof ArrayBuffer !== 'undefined' && raw.buffer instanceof ArrayBuffer) ||
+              Object.prototype.toString.call(raw.buffer) === '[object ArrayBuffer]'))
+        )) {
+            view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+        }
+    } catch (e) {
+        return -1;
+    }
+    if (!view || view.byteLength <= 0 || view.byteLength > capacity) return -1;
     HEAPU8.set(view, dst);
     return view.byteLength | 0;
+});
+
+EM_JS(void, krkr2_web_text_hook_report_fatal, (const char *message), {
+    var text = UTF8ToString(message);
+    if (typeof Module !== 'undefined' && typeof Module['printErr'] === 'function') {
+        Module['printErr'](text);
+    } else if (typeof console !== 'undefined' && typeof console.error === 'function') {
+        console.error(text);
+    }
+    if (typeof Module !== 'undefined' && typeof Module['onAbort'] === 'function') {
+        Module['onAbort'](text);
+    }
 });
 
 extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_text_hook_abi() { return 1; }
 
 namespace {
 
+constexpr int kHookPollUnchanged = 0;
+constexpr int kHookPollAbsent = 1;
+constexpr int kHookPollReady = 2;
+constexpr int kHookPollInvalidType = -1;
+constexpr int kHookPollSizeOutOfBounds = -2;
+
 struct WebTextHookRuntime {
     std::mutex mutex;
     bool initialized = false;
+    bool fatal_reported = false;
+    std::string fatal_error;
     TVPWebTextHook::TextHookTable table;
 
-    void EnsureLoadedLocked() {
-        if(initialized) return;
+    bool ReloadLocked(bool force_reload) {
+        const int status = krkr2_web_text_hook_poll(
+            (force_reload || !initialized) ? 1 : 0);
         initialized = true;
+        if(status == kHookPollUnchanged) {
+            return fatal_error.empty();
+        }
+
+        fatal_error.clear();
+        fatal_reported = false;
+
+        if(status == kHookPollAbsent) {
+            table.Clear();
+            return true;
+        }
+        if(status == kHookPollInvalidType) {
+            table.Clear();
+            fatal_error =
+                "RTXTTHK1 invalid Module._textHookBytes type (expected "
+                "ArrayBufferView or ArrayBuffer)";
+            return false;
+        }
+        if(status == kHookPollSizeOutOfBounds) {
+            table.Clear();
+            fatal_error = "RTXTTHK1 payload size is out of bounds";
+            return false;
+        }
+        if(status != kHookPollReady) {
+            table.Clear();
+            fatal_error =
+                "RTXTTHK1 unexpected Module._textHookBytes poll status " +
+                std::to_string(status);
+            return false;
+        }
+
         const int len = krkr2_web_text_hook_byte_length();
         if(len <= 0 ||
            static_cast<std::size_t>(len) > TVPWebTextHook::kMaxPayloadBytes) {
-            return;
+            table.Clear();
+            fatal_error = "RTXTTHK1 payload size " + std::to_string(len) +
+                          " is out of bounds";
+            return false;
         }
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(len));
         const int copied = krkr2_web_text_hook_copy_bytes(bytes.data(), len);
         if(copied != len) {
-            return;
+            table.Clear();
+            fatal_error =
+                "RTXTTHK1 failed to copy payload bytes from "
+                "Module._textHookBytes";
+            return false;
         }
-        table.Load(bytes.data(), bytes.size());
+        std::string load_error;
+        if(!table.Load(bytes.data(), bytes.size(), &load_error)) {
+            fatal_error = load_error.empty() ? "RTXTTHK1 payload is invalid"
+                                             : std::move(load_error);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -1309,18 +2044,73 @@ std::string TtstrToUtf8(const TJS::ttstr &str) {
 
 } // namespace
 
+extern "C" EMSCRIPTEN_KEEPALIVE int krkr2_host_text_hook_reload() {
+    auto &runtime = GetWebTextHookRuntime();
+    std::string err;
+    int result = 0;
+    {
+        std::lock_guard<std::mutex> lock(runtime.mutex);
+        if(!runtime.ReloadLocked(true)) {
+            err = runtime.fatal_error;
+            runtime.fatal_reported = true;
+            result = -1;
+        } else {
+            result = runtime.table.IsActive() ? 1 : 0;
+        }
+    }
+    if(!err.empty()) {
+        krkr2_web_text_hook_report_fatal(err.c_str());
+    }
+    return result;
+}
+
+void TVPWebEnsureTextHookLoaded() {
+    auto &runtime = GetWebTextHookRuntime();
+    std::string err;
+    bool should_report = false;
+    {
+        std::lock_guard<std::mutex> lock(runtime.mutex);
+        if(!runtime.ReloadLocked(false)) {
+            err = runtime.fatal_error;
+            should_report = !runtime.fatal_reported;
+            runtime.fatal_reported = true;
+        }
+    }
+    if(!err.empty()) {
+        if(should_report) {
+            krkr2_web_text_hook_report_fatal(err.c_str());
+        }
+        const std::u16string u16 = TVPWebTextHook::Utf8ToUtf16(err);
+        const TJS::ttstr msg =
+            u16.empty() ? TJS::ttstr(TJS_W("RTXTTHK1 invalid text hook table"))
+                        : TJS::ttstr(u16.data(), u16.size());
+        TVPThrowExceptionMessage(msg.c_str());
+    }
+}
+
 TJS::iTJSTextReadStream *TVPWebWrapTextReadStream(
     const TJS::ttstr &name, TJS::iTJSTextReadStream *stream) {
     if(!stream) return nullptr;
 
+    try {
+        TVPWebEnsureTextHookLoaded();
+    } catch(...) {
+        stream->Destruct();
+        throw;
+    }
+
     auto &runtime = GetWebTextHookRuntime();
     {
         std::lock_guard<std::mutex> lock(runtime.mutex);
-        runtime.EnsureLoadedLocked();
         if(!runtime.table.HasTextMappings()) return stream;
     }
 
-    const std::string normalized = TtstrToUtf8(TVPNormalizeStorageName(name));
+    // Resolve autoPath (e.g. KAG3 `[jump storage="pro.ks"]` ->
+    // `file://./data.xp3>scenario/pro.ks`) before extracting script candidates
+    // so script-qualified `by_id` keys match archive-relative paths.
+    const TJS::ttstr placed = TVPGetPlacedPath(name);
+    const std::string normalized = TtstrToUtf8(
+        placed.IsEmpty() ? TVPNormalizeStorageName(name) : placed);
     if(!TVPWebTextHook::IsKagScenarioPath(normalized)) return stream;
     if(!TVPDataPath.IsEmpty()) {
         const std::string data_path = TtstrToUtf8(TVPDataPath);
@@ -1351,7 +2141,7 @@ TJS::iTJSTextReadStream *TVPWebWrapTextReadStream(
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(runtime.mutex);
-        changed = runtime.table.RewriteKagScenario(utf8, rewritten);
+        changed = runtime.table.RewriteKagScenario(utf8, rewritten, normalized);
     }
     if(changed) {
         return new tTVPWebTextHookReadStream(
@@ -1363,9 +2153,10 @@ TJS::iTJSTextReadStream *TVPWebWrapTextReadStream(
 void TVPWebTranslateDrawText(TJS::ttstr &text) {
     if(text.length() <= 1) return;
 
+    TVPWebEnsureTextHookLoaded();
+
     auto &runtime = GetWebTextHookRuntime();
     std::lock_guard<std::mutex> lock(runtime.mutex);
-    runtime.EnsureLoadedLocked();
     if(!runtime.table.HasTextMappings()) return;
 
     const std::string utf8 = TtstrToUtf8(text);
@@ -1377,9 +2168,10 @@ void TVPWebTranslateDrawText(TJS::ttstr &text) {
 }
 
 bool TVPWebTextHookFontPriority() {
+    TVPWebEnsureTextHookLoaded();
+
     auto &runtime = GetWebTextHookRuntime();
     std::lock_guard<std::mutex> lock(runtime.mutex);
-    runtime.EnsureLoadedLocked();
     return runtime.table.FontPriority();
 }
 
