@@ -191,6 +191,7 @@
             return hashTuple(["vlfs-derived", 1, rawObjectKey, entryPath, method, size]);
         },
         _entries: new Map(),     // path → entry
+        _aliases: new Map(),     // path → canonical entry path (共享底层条目，不重复解压)
         _lowerIndex: new Map(),  // lowercased path → Set<canonical path>（文件与目录都收录）
         _dirs: new Map(),        // dirPath → Map<name, name>（保留大小写不同的孩子名）
         _fds: new Map(),
@@ -212,6 +213,7 @@
 
         async init() {
             this._entries.clear();
+            this._aliases.clear();
             this._lowerIndex.clear();
             this._dirs.clear();
             this._fds.clear();
@@ -492,8 +494,27 @@
             }
         },
 
+        _registerAlias(aliasPath, targetPath) {
+            aliasPath = normPath(aliasPath);
+            targetPath = normPath(targetPath);
+            if (this._entries.has(aliasPath) || !this._entries.has(targetPath)) return;
+            this._aliases.set(aliasPath, targetPath);
+            this._indexPath(aliasPath);
+            var dir = dirname(aliasPath);
+            this._ensureDirNode(dir);
+            this._dirs.get(dir).set(basename(aliasPath), basename(aliasPath));
+        },
+
+        _resolveEntry(path) {
+            var direct = this._entries.get(path);
+            if (direct) return direct;
+            var target = this._aliases.get(path);
+            return target ? this._entries.get(target) : undefined;
+        },
+
         _register(path, entry) {
             path = normPath(path);
+            this._aliases.delete(path);
             var old = this._entries.get(path);
             if (old) this._dropEntryCache(old);
             entry.id = this._nextEntryId++;
@@ -674,6 +695,11 @@
                         opts.onProgress(deflated.length, deflated.length, '');
                 }
             }
+            var bundledCjk = normPath(mountPrefix + '/NotoSansSC-Regular.otf');
+            var fallbackFont = normPath(mountPrefix + '/DroidSansFallback.ttf');
+            if (this._entries.has(bundledCjk) && !this._entries.has(fallbackFont)) {
+                this._registerAlias(fallbackFont, bundledCjk);
+            }
             return { paths: paths, xp3Paths: xp3Paths };
         },
 
@@ -682,14 +708,14 @@
         // 0=不存在 1=文件 2=目录
         has(path) {
             path = normPath(path);
-            if (this._entries.has(path)) return 1;
+            if (this._resolveEntry(path)) return 1;
             if (this._dirs.has(path)) return 2;
             return 0;
         },
 
         stat(path) {
             path = normPath(path);
-            var e = this._entries.get(path);
+            var e = this._resolveEntry(path);
             if (e) return { size: e.size, isDir: false };
             if (this._dirs.has(path)) return { size: 0, isDir: true };
             return null;
@@ -704,7 +730,7 @@
         // 精确路径优先；大小写折叠必须唯一，不能由注册顺序选择文件。
         resolveCase(path) {
             path = normPath(path);
-            if (this._entries.has(path) || this._dirs.has(path)) return path;
+            if (this._resolveEntry(path) || this._dirs.has(path)) return path;
             var paths = this._lowerIndex.get(path.toLowerCase());
             return paths && paths.size === 1 ? paths.values().next().value : null;
         },
@@ -722,7 +748,7 @@
             var out = [];
             for (var name of children.values()) {
                 var child = path === '/' ? '/' + name : path + '/' + name;
-                var e = this._entries.get(child);
+                var e = this._resolveEntry(child);
                 if (e) out.push({ name: name, isDir: false, size: e.size < 0 ? 0 : e.size });
                 else if (this._dirs.has(child)) out.push({ name: name, isDir: true, size: 0 });
             }
@@ -775,10 +801,10 @@
                     data: new Uint8Array(4096), cap: 0
                 });
             } else {
-                entry = this._entries.get(path);
+                entry = this._resolveEntry(path);
                 if (!entry) {
                     var resolved = this.resolveCase(path);
-                    if (resolved) entry = this._entries.get(resolved);
+                    if (resolved) entry = this._resolveEntry(resolved);
                 }
                 if (!entry) return -1;
             }
@@ -1011,8 +1037,27 @@
             if (e.opfsFile) return;
             if (e._spill) return e._spill;
             var targetDir = this._opfsDir;
-            if (!targetDir) throw new Error('vlfs: OPFS unavailable for deflate entry');
             var self = this;
+            if (!targetDir) {
+                if (e.size > 16 * 1024 * 1024) {
+                    throw new Error('vlfs: OPFS unavailable for deflate entry');
+                }
+                e._spill = (async function () {
+                    if (e.dataOffset < 0) await self._resolveZipDataOffset(e);
+                    var src = await self._readZipSourceStream(
+                        e.zipSource, e.dataOffset, e.compSize);
+                    var blob = await new Response(
+                        src.pipeThrough(new DecompressionStream('deflate-raw'))
+                    ).blob();
+                    if (blob.size !== e.size) {
+                        console.warn('[vlfs] blob spill size mismatch', blob.size, '!=', e.size);
+                        e.size = blob.size;
+                    }
+                    e.opfsFile = blob;
+                })();
+                try { await e._spill; } finally { e._spill = null; }
+                return;
+            }
             e._spill = (async function () {
                 if (e.dataOffset < 0) await self._resolveZipDataOffset(e);
                 var name = 'e' + e.id;
