@@ -208,6 +208,8 @@ elseif(WEB)
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/assets.zip
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/cmake/CreateStoredZip.py
+            --deflate
+            --exclude DroidSansFallback.ttf
             ${CMAKE_CURRENT_BINARY_DIR}/assets.zip
             ${CMAKE_CURRENT_SOURCE_DIR}/ui/cocos-studio
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui/cocos-studio

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {webcrypto, createHash} from 'node:crypto';
 const source = await fs.readFile(new URL('../../platforms/web/vlfs.js', import.meta.url), 'utf8');
-const sandbox = {Blob, DataView, DecompressionStream, ReadableStream, Map, Math, TextDecoder, TextEncoder,
+const sandbox = {Blob, DataView, DecompressionStream, ReadableStream, Response, Map, Math, TextDecoder, TextEncoder,
  Uint8Array, URL, AbortController, clearTimeout, console: {log(){},warn(){}}, crypto:webcrypto,
  navigator:{storage:{async getDirectory(){throw Error('unavailable');}}},window:{},
  fetch(){throw Error('VLFS must not fetch');}};
@@ -170,6 +170,37 @@ assert.equal(createHash('sha256').update(listing).digest('hex'),vlfs.contractSha
  assert.deepEqual(Array.from(vlfs.readCached(zfd, 4)), [50, 60, 70, 80]);
  assert.equal(zipTryHits, 1);
  vlfs.close(zfd);
+}
+// Bundled deflated NotoSansSC-Regular.otf aliases DroidSansFallback.ttf even without OPFS.
+{
+ const {deflateRawSync} = await import('node:zlib');
+ const fontPayload = new TextEncoder().encode('OTTO-MOCK-NOTO-SANS-SC-FONT-DATA');
+ const compressed = deflateRawSync(fontPayload);
+ const nameBytes = new TextEncoder().encode('NotoSansSC-Regular.otf');
+ const lfh = new Uint8Array(30 + nameBytes.length);
+ const lv = new DataView(lfh.buffer);
+ lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(8, 8, true);
+ lv.setUint32(18, compressed.length, true); lv.setUint32(22, fontPayload.length, true);
+ lv.setUint16(26, nameBytes.length, true); lfh.set(nameBytes, 30);
+ const cdh = new Uint8Array(46 + nameBytes.length);
+ const cv = new DataView(cdh.buffer);
+ cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+ cv.setUint16(10, 8, true); cv.setUint32(20, compressed.length, true); cv.setUint32(24, fontPayload.length, true);
+ cv.setUint16(28, nameBytes.length, true); cv.setUint32(42, 0, true); cdh.set(nameBytes, 46);
+ const eocd = new Uint8Array(22);
+ const ev = new DataView(eocd.buffer);
+ ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, 1, true); ev.setUint16(10, 1, true);
+ ev.setUint32(12, cdh.length, true); ev.setUint32(16, lfh.length + compressed.length, true);
+ const zipBuf = new Uint8Array(lfh.length + compressed.length + cdh.length + eocd.length);
+ zipBuf.set(lfh, 0); zipBuf.set(compressed, lfh.length);
+ zipBuf.set(cdh, lfh.length + compressed.length); zipBuf.set(eocd, lfh.length + compressed.length + cdh.length);
+ await vlfs.registerZipBlob(new Blob([zipBuf]), {stripPrefix: '', eagerDeflate: false});
+ assert.equal(vlfs.has('/NotoSansSC-Regular.otf'), 1);
+ assert.equal(vlfs.has('/DroidSansFallback.ttf'), 1);
+ assert.equal(vlfs.stat('/DroidSansFallback.ttf').size, fontPayload.length);
+ const afd = vlfs.open('/DroidSansFallback.ttf', 0);
+ assert.deepEqual(await vlfs.read(afd, fontPayload.length), fontPayload);
+ vlfs.close(afd);
 }
 // Static shell.html <-> vlfs.js API contract check: every VLFS.<method>(...)
 // call in platforms/web/shell.html must exist on VLFS, and no removed legacy
