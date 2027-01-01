@@ -81,6 +81,10 @@ static tTVPMouseButton _mouseBtn;
 static int _touchBeginTick;
 static bool _virutalMouseMode = false;
 static bool _mouseMoved, _mouseClickedDown;
+#ifdef __EMSCRIPTEN__
+#include "web/WebJspiGuard.h"
+#endif
+
 static tjs_uint8 _scancode[0x200];
 static tjs_uint16 _keymap[0x200];
 static Label *_fpsLabel = nullptr;
@@ -646,7 +650,14 @@ public:
         switch(e->getMouseButton()) {
             case EventMouse::MouseButton::BUTTON_LEFT:
                 _mouseBtn = mbLeft;
+#ifdef __EMSCRIPTEN__
+                // Web platform boundary: a left mouse button pressed before a
+                // JSPI stall and released during the stall must release button
+                // state without firing a synthetic onClick on the post-stall scene.
+                onMouseUp(pt, !krkr2_web_is_mouse_up_cancelled());
+#else
                 onMouseUp(pt, true);
+#endif
                 MouseEventOwnsCurrentPress = false;
                 break;
             case EventMouse::MouseButton::BUTTON_RIGHT:
@@ -826,10 +837,22 @@ public:
         }
 
         if(_touches.size() == 0) {
+#ifdef __EMSCRIPTEN__
+            // Web platform boundary: clear pressed bit on cancelled touch so
+            // System.getKeyState(VK_LBUTTON) never stays stuck after a pre-stall
+            // hold/drag is released during JSPI suspension, and avoid emitting
+            // an orphan onMouseUp when onTouchMoved never posted onMouseDown.
+            const bool hadMouseDown = _touchMoved;
+            _scancode[TVPConvertMouseBtnToVKCode(_mouseBtn)] &= 0x10;
+#endif
             _dragging = false;
             _touchMoved = false;
 
-            if(TJSNativeInstance && !MouseEventOwnsCurrentPress) {
+            if(TJSNativeInstance && !MouseEventOwnsCurrentPress
+#ifdef __EMSCRIPTEN__
+               && hadMouseDown
+#endif
+            ) {
                 Vec2 nsp = PrimaryLayerArea->convertTouchToNodeSpace(touch);
                 _LastMouseX = nsp.x,
                 _LastMouseY = PrimaryLayerArea->getContentSize().height - nsp.y;

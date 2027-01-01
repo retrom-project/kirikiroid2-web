@@ -15,7 +15,107 @@
 
 #include <SDL2/SDL.h>
 
+#include <cstdint>
 #include <unordered_map>
+
+extern "C" __attribute__((weak)) int krkr2_web_filter_input_event(int kind, int64_t id);
+extern "C" __attribute__((weak)) int krkr2_web_consume_cancelled_finger_up(int64_t finger_id);
+extern "C" __attribute__((weak)) int krkr2_web_consume_cancelled_mouse_up(int64_t button);
+extern "C" __attribute__((weak)) void krkr2_web_set_mouse_up_cancelled(int cancelled);
+
+namespace {
+struct ScopedCancelledMouseUp {
+    bool active;
+    explicit ScopedCancelledMouseUp(bool cancelled) : active(cancelled) {
+        if (active && krkr2_web_set_mouse_up_cancelled)
+            krkr2_web_set_mouse_up_cancelled(1);
+    }
+    ~ScopedCancelledMouseUp() {
+        if (active && krkr2_web_set_mouse_up_cancelled)
+            krkr2_web_set_mouse_up_cancelled(0);
+    }
+};
+} // namespace
+
+static int SDLCALL sdlJspiEventFilter(void *, SDL_Event *event) {
+    if (!event)
+        return 1;
+    // Drop SDL2's touch-emulated mouse events here: GLViewImpl handles touch
+    // directly via SDL_FINGER*, and letting SDL_TOUCH_MOUSEID enter the mouse
+    // isolator or queue can leak synthetic mouse-up events once _touchActive
+    // clears after SDL_FINGERUP.
+    switch (event->type) {
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        if (event->button.which == SDL_TOUCH_MOUSEID)
+            return 0;
+        break;
+    case SDL_MOUSEMOTION:
+        if (event->motion.which == SDL_TOUCH_MOUSEID)
+            return 0;
+        break;
+    case SDL_MOUSEWHEEL:
+        if (event->wheel.which == SDL_TOUCH_MOUSEID)
+            return 0;
+        break;
+    default:
+        break;
+    }
+    if (!krkr2_web_filter_input_event)
+        return 1;
+    int kind = 0; // NonInput
+    int64_t id = 0;
+    switch (event->type) {
+    case SDL_KEYDOWN:
+        kind = 1;
+        id = static_cast<int64_t>(event->key.keysym.sym);
+        break;
+    case SDL_KEYUP:
+        kind = 2;
+        id = static_cast<int64_t>(event->key.keysym.sym);
+        break;
+    case SDL_TEXTINPUT:
+    case SDL_TEXTEDITING:
+#ifdef SDL_TEXTEDITING_EXT
+    case SDL_TEXTEDITING_EXT:
+#endif
+    case SDL_MULTIGESTURE:
+    case SDL_DOLLARGESTURE:
+    case SDL_DOLLARRECORD:
+        kind = 3;
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+        kind = 4;
+        id = static_cast<int64_t>(event->button.button);
+        break;
+    case SDL_MOUSEBUTTONUP:
+        kind = 5;
+        id = static_cast<int64_t>(event->button.button);
+        break;
+    case SDL_MOUSEMOTION:
+        kind = 6;
+        break;
+    case SDL_MOUSEWHEEL:
+        kind = 7;
+        break;
+    case SDL_FINGERDOWN:
+        kind = 8;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    case SDL_FINGERUP:
+        kind = 9;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    case SDL_FINGERMOTION:
+        kind = 10;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    default:
+        // Always preserve SDL_WINDOWEVENT, SDL_QUIT and all non-input events.
+        return 1;
+    }
+    return krkr2_web_filter_input_event(kind, id);
+}
 
 NS_CC_BEGIN
 
@@ -41,6 +141,7 @@ GLViewImpl::GLViewImpl()
 
 GLViewImpl::~GLViewImpl()
 {
+    SDL_SetEventFilter(nullptr, nullptr);
     if (_sdlGLContext) {
         SDL_GL_DeleteContext(_sdlGLContext);
     }
@@ -89,6 +190,7 @@ bool GLViewImpl::initWithRect(const std::string& viewName, Rect rect, float fram
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         return false;
     }
+    SDL_SetEventFilter(sdlJspiEventFilter, nullptr);
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     // Emscripten maps GLES 3 to WebGL2. MAX_WEBGL_VERSION only sets an upper
@@ -389,7 +491,13 @@ void GLViewImpl::handleSDLEvents()
             float y = event.tfinger.y * _screenSize.height;
             intptr_t id = static_cast<intptr_t>(event.tfinger.fingerId);
             _activeTouchIds.erase(id);
-            handleTouchesEnd(1, &id, &x, &y);
+            if (krkr2_web_consume_cancelled_finger_up &&
+                krkr2_web_consume_cancelled_finger_up(
+                    static_cast<int64_t>(event.tfinger.fingerId))) {
+                handleTouchesCancel(1, &id, &x, &y);
+            } else {
+                handleTouchesEnd(1, &id, &x, &y);
+            }
             if (_activeTouchIds.empty())
                 _touchActive = false;
             break;
@@ -452,12 +560,20 @@ void GLViewImpl::onMouseEvent(SDL_Event& event)
     }
     case SDL_MOUSEBUTTONUP:
     {
+        const bool cancelled = krkr2_web_consume_cancelled_mouse_up &&
+            krkr2_web_consume_cancelled_mouse_up(
+                static_cast<int64_t>(event.button.button));
         if (event.button.button == SDL_BUTTON_LEFT && _captured) {
             _captured = false;
             intptr_t id = 0;
-            handleTouchesEnd(1, &id, &cursorX, &cursorY);
+            if (cancelled) {
+                handleTouchesCancel(1, &id, &cursorX, &cursorY);
+            } else {
+                handleTouchesEnd(1, &id, &cursorX, &cursorY);
+            }
         }
 
+        ScopedCancelledMouseUp cancelledScope(cancelled);
         EventMouse mouseEvent(EventMouse::MouseEventType::MOUSE_UP);
         mouseEvent.setCursorPosition(glX, glY);
         mouseEvent.setMouseButton(mouseButtonFromSDL(event.button.button));

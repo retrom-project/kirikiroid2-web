@@ -21,6 +21,10 @@
 #include "NativeEventQueue.h"
 #include "UserEvent.h"
 
+#ifdef __EMSCRIPTEN__
+extern "C" int krkr2_web_is_jspi_suspended(void);
+#endif
+
 //---------------------------------------------------------------------------
 
 // TVP Timer class gives ability of triggering event on punctual
@@ -195,6 +199,14 @@ void tTVPTimerThread::Execute() {
         // clamp to TVP_LEAST_TIMER_INTERVAL ...
         if(sleeptime != INFINITE && sleeptime < TVP_LEAST_TIMER_INTERVAL)
             sleeptime = TVP_LEAST_TIMER_INTERVAL;
+#ifdef __EMSCRIPTEN__
+        // Avoid spinning every 3ms on the timer worker while the main thread's
+        // JSPI I/O stall freezes the virtual engine clock; FrameScan runs on
+        // the first resumed frame so timer delivery latency stays unaffected.
+        if(sleeptime != INFINITE && sleeptime < 16 &&
+           krkr2_web_is_jspi_suspended())
+            sleeptime = 16;
+#endif
 
         Event.WaitFor(sleeptime); // wait until sleeptime is elapsed
                                   // or Event->SetEvent() is executed.

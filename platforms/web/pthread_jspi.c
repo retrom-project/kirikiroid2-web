@@ -25,15 +25,29 @@ EMSCRIPTEN_KEEPALIVE void krkr2_pthread_create_failed(
 }
 
 extern void _emscripten_thread_free_data(pthread_t thread);
+extern int krkr2_futex_may_suspend(void);
+extern void krkr2_web_jspi_suspend_begin(void) __attribute__((weak));
+extern void krkr2_web_jspi_suspend_end(void) __attribute__((weak));
 
 typedef int (*create_fn)(pthread_t *, const pthread_attr_t *,
                          void *(*)(void *), void *);
+
+static void leave_jspi_guard(bool *guarded) {
+    if (*guarded && krkr2_web_jspi_suspend_end) {
+        krkr2_web_jspi_suspend_end();
+    }
+}
 
 static int create(create_fn original, pthread_t *thread,
                   const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
     struct create_state state = {0};
     struct create_state *previous = current_create;
     current_create = &state;
+    bool guarded __attribute__((cleanup(leave_jspi_guard))) =
+        emscripten_is_main_browser_thread() && krkr2_futex_may_suspend();
+    if (guarded && krkr2_web_jspi_suspend_begin) {
+        krkr2_web_jspi_suspend_begin();
+    }
     int result = original(thread, attr, entry, arg);
     if (result && state.failed_thread) {
         _emscripten_thread_free_data(state.failed_thread);
@@ -69,7 +83,6 @@ WRAP_CREATE(emscripten_builtin_pthread_create)
 extern int __real_emscripten_futex_wait(volatile void *, uint32_t, double);
 extern int __real_emscripten_futex_wake(volatile void *, int);
 extern bool __real__emscripten_yield(double);
-extern int krkr2_futex_may_suspend(void);
 extern void krkr2_futex_yield(void);
 
 // Aligned futex addresses cannot equal this notification marker. Publishing
@@ -82,10 +95,14 @@ struct futex_scope {
     struct futex_scope *previous;
     volatile void *address;
     bool woken;
+    bool jspi_guarded;
 };
 static _Thread_local struct futex_scope *current_futex;
 
 static void leave_futex_scope(struct futex_scope *scope) {
+    if (scope->jspi_guarded && krkr2_web_jspi_suspend_end) {
+        krkr2_web_jspi_suspend_end();
+    }
     current_futex = scope->previous;
 }
 
@@ -94,10 +111,17 @@ int __wrap_emscripten_futex_wait(volatile void *address, uint32_t value,
     if (!emscripten_is_main_browser_thread() || !krkr2_futex_may_suspend()) {
         return __real_emscripten_futex_wait(address, value, timeout);
     }
+    // Only untimed waits (mutex/condvar waits on workers doing proxied I/O)
+    // engage the JSPI input-isolation and virtual-clock guard; timed waits
+    // keep the clock running so sleep/timeout loops still expire normally.
+    const bool untimed = (timeout == __builtin_huge_val());
     struct futex_scope scope __attribute__((cleanup(leave_futex_scope))) = {
-        current_futex, address, false
+        current_futex, address, false, untimed
     };
     current_futex = &scope;
+    if (untimed && krkr2_web_jspi_suspend_begin) {
+        krkr2_web_jspi_suspend_begin();
+    }
     int result = __real_emscripten_futex_wait(address, value, timeout);
     // Only this wait's own yield reports a recorded wake as an interruption.
     if (result == -EINTR && scope.woken) {
