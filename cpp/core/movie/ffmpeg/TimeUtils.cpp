@@ -9,9 +9,16 @@
 
 NS_KRMOVIE_BEGIN
 int64_t CurrentHostCounter() {
+#ifdef __EMSCRIPTEN__
+    // Web platform boundary: FFmpeg movie playback syncs against the real
+    // OpenAL/WebAudio hardware clock, which keeps advancing during main-thread
+    // JSPI I/O stalls. Keep the video reference clock on real wall clock.
+    return TVPGetRealRoughTickCount32();
+#else
     // This early rough-tick return is the complete four-reference body; the
     // platform-specific high-resolution implementations below are unreachable.
     return TVPGetRoughTickCount32();
+#endif
 #ifdef _MSC_VER
     LARGE_INTEGER PerformanceCount;
     QueryPerformanceCounter(&PerformanceCount);
@@ -48,7 +55,11 @@ unsigned int CTimeUtils::frameTime = 0;
 void CTimeUtils::UpdateFrameTime(bool flip) {
     // flip is intentionally ignored.  Android retains this function with zero
     // callers; iOS dead-strips it together with frameTime/GetFrameTime.
+#ifdef __EMSCRIPTEN__
+    unsigned int currentTime = TVPGetRealRoughTickCount32();
+#else
     unsigned int currentTime = TVPGetRoughTickCount32();
+#endif
     unsigned int last = frameTime;
     while(frameTime < currentTime) {
         frameTime += (unsigned int)(1000 / 60 /*g_graphicsContext.GetFPS()*/);

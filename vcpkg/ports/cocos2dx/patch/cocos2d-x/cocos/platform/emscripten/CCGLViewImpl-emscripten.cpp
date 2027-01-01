@@ -15,7 +15,68 @@
 
 #include <SDL2/SDL.h>
 
+#include <cstdint>
 #include <unordered_map>
+
+extern "C" __attribute__((weak)) int krkr2_web_filter_input_event(int kind, int64_t id);
+extern "C" __attribute__((weak)) int krkr2_web_consume_cancelled_finger_up(int64_t finger_id);
+
+static int SDLCALL sdlJspiEventFilter(void *, SDL_Event *event) {
+    if (!event || !krkr2_web_filter_input_event)
+        return 1;
+    int kind = 0; // NonInput
+    int64_t id = 0;
+    switch (event->type) {
+    case SDL_KEYDOWN:
+        kind = 1;
+        id = static_cast<int64_t>(event->key.keysym.sym);
+        break;
+    case SDL_KEYUP:
+        kind = 2;
+        id = static_cast<int64_t>(event->key.keysym.sym);
+        break;
+    case SDL_TEXTINPUT:
+    case SDL_TEXTEDITING:
+#ifdef SDL_TEXTEDITING_EXT
+    case SDL_TEXTEDITING_EXT:
+#endif
+    case SDL_MULTIGESTURE:
+    case SDL_DOLLARGESTURE:
+    case SDL_DOLLARRECORD:
+        kind = 3;
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+        kind = 4;
+        id = static_cast<int64_t>(event->button.button);
+        break;
+    case SDL_MOUSEBUTTONUP:
+        kind = 5;
+        id = static_cast<int64_t>(event->button.button);
+        break;
+    case SDL_MOUSEMOTION:
+        kind = 6;
+        break;
+    case SDL_MOUSEWHEEL:
+        kind = 7;
+        break;
+    case SDL_FINGERDOWN:
+        kind = 8;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    case SDL_FINGERUP:
+        kind = 9;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    case SDL_FINGERMOTION:
+        kind = 10;
+        id = static_cast<int64_t>(event->tfinger.fingerId);
+        break;
+    default:
+        // Always preserve SDL_WINDOWEVENT, SDL_QUIT and all non-input events.
+        return 1;
+    }
+    return krkr2_web_filter_input_event(kind, id);
+}
 
 NS_CC_BEGIN
 
@@ -41,6 +102,7 @@ GLViewImpl::GLViewImpl()
 
 GLViewImpl::~GLViewImpl()
 {
+    SDL_SetEventFilter(nullptr, nullptr);
     if (_sdlGLContext) {
         SDL_GL_DeleteContext(_sdlGLContext);
     }
@@ -89,6 +151,7 @@ bool GLViewImpl::initWithRect(const std::string& viewName, Rect rect, float fram
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         return false;
     }
+    SDL_SetEventFilter(sdlJspiEventFilter, nullptr);
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     // Emscripten maps GLES 3 to WebGL2. MAX_WEBGL_VERSION only sets an upper
@@ -389,7 +452,13 @@ void GLViewImpl::handleSDLEvents()
             float y = event.tfinger.y * _screenSize.height;
             intptr_t id = static_cast<intptr_t>(event.tfinger.fingerId);
             _activeTouchIds.erase(id);
-            handleTouchesEnd(1, &id, &x, &y);
+            if (krkr2_web_consume_cancelled_finger_up &&
+                krkr2_web_consume_cancelled_finger_up(
+                    static_cast<int64_t>(event.tfinger.fingerId))) {
+                handleTouchesCancel(1, &id, &x, &y);
+            } else {
+                handleTouchesEnd(1, &id, &x, &y);
+            }
             if (_activeTouchIds.empty())
                 _touchActive = false;
             break;

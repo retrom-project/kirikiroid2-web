@@ -63,6 +63,25 @@
 #include <fmt/printf.h>
 
 #ifdef __EMSCRIPTEN__
+#include "web/WebJspiGuard.h"
+// Web platform boundary: hardware audio playback (OpenAL/WebAudio) continues
+// advancing on wall clock during main-thread JSPI I/O stalls. Buffer refill,
+// decode pacing and audio label interpolation must read the real wall clock
+// so playing BGM never starves and label sync matches actual audio output.
+static inline tjs_uint64 TVPWaveClockTickCount() {
+    return TVPGetRealTickCount();
+}
+static inline DWORD TVPWaveClockRoughTick32() {
+    return TVPGetRealRoughTickCount32();
+}
+#else
+static inline tjs_uint64 TVPWaveClockTickCount() { return TVPGetTickCount(); }
+static inline DWORD TVPWaveClockRoughTick32() {
+    return TVPGetRoughTickCount32();
+}
+#endif
+
+#ifdef __EMSCRIPTEN__
 EM_ASYNC_JS(void, TVPWaitWaveSoundContinuation, (uintptr_t token), {
     var waits = globalThis.__tvpWaveSoundContinuationWaits;
     if (!waits) {
@@ -1681,7 +1700,7 @@ void tTVPWaveSoundBufferThread::UtilWndProc(NativeEvent &ev) {
 
         WndProcToBeCalled = false;
 
-        tjs_int64 tick = TVPGetTickCount();
+        tjs_int64 tick = TVPWaveClockTickCount();
 
         int nearest_next = TVP_TIMEOFS_INVALID_VALUE;
 
@@ -1699,7 +1718,7 @@ void tTVPWaveSoundBufferThread::UtilWndProc(NativeEvent &ev) {
 
         if(nearest_next != TVP_TIMEOFS_INVALID_VALUE) {
             PendingLabelEventExists = true;
-            NextLabelEventTick = TVPGetRoughTickCount32() + nearest_next;
+            NextLabelEventTick = TVPWaveClockRoughTick32() + nearest_next;
         } else {
             PendingLabelEventExists = false;
         }
@@ -1712,7 +1731,7 @@ void tTVPWaveSoundBufferThread::UtilWndProc(NativeEvent &ev) {
 void tTVPWaveSoundBufferThread::ReschedulePendingLabelEvent(tjs_int tick) {
     if(tick == TVP_TIMEOFS_INVALID_VALUE)
         return; // no need to reschedule
-    DWORD eventtick = TVPGetRoughTickCount32() + tick;
+    DWORD eventtick = TVPWaveClockRoughTick32() + tick;
 
     tTJSCriticalSectionHolder holder(TVPWaveSoundBufferVectorCS);
 
@@ -1735,7 +1754,7 @@ void tTVPWaveSoundBufferThread::Execute() {
     while(!GetTerminated()) {
 #endif
         // thread loop for playing thread
-        DWORD time = TVPGetRoughTickCount32();
+        DWORD time = TVPWaveClockRoughTick32();
         TVPPushEnvironNoise(&time, sizeof(time));
 
         { // thread-protected
@@ -1783,7 +1802,7 @@ void tTVPWaveSoundBufferThread::Execute() {
         } // end-of-thread-protected
 
         DWORD time2;
-        time2 = TVPGetRoughTickCount32();
+        time2 = TVPWaveClockRoughTick32();
         time = time2 - time;
 
         if(time < TVP_WSB_THREAD_SLEEP_TIME) {
@@ -1994,7 +2013,7 @@ tTVPWaveSoundBufferDecodeThread::~tTVPWaveSoundBufferDecodeThread() {
 void tTVPWaveSoundBufferDecodeThread::Execute() {
     while(!GetTerminated()) {
         // decoder thread main loop
-        DWORD st = TVPGetTickCount();
+        DWORD st = TVPWaveClockTickCount();
         while(Running) {
             bool wait;
             DWORD et;
@@ -2038,7 +2057,7 @@ void tTVPWaveSoundBufferDecodeThread::Execute() {
                 break;
 
             if(Running) {
-                et = TVPGetTickCount();
+                et = TVPWaveClockTickCount();
                 TVPPushEnvironNoise(&et, sizeof(et));
                 if(wait) {
                     // buffer is full; sleep longer
@@ -3189,7 +3208,7 @@ void tTJSNI_WaveSoundBuffer::ResetLastCheckedDecodePos(DWORD pp) {
     }
     if(L1BufferDecodeSamplePos[rblock] != -1) {
         LastCheckedDecodePos = L1BufferDecodeSamplePos[rblock] + offset;
-        LastCheckedTick = TVPGetTickCount();
+        LastCheckedTick = TVPWaveClockTickCount();
     }
 #endif
 }
@@ -3254,7 +3273,7 @@ tjs_int tTJSNI_WaveSoundBuffer::GetNearestEventStep() {
     if(LastCheckedDecodePos == -1)
         ResetLastCheckedDecodePos();
     tjs_int64 decodepos =
-        (TVPGetTickCount() - LastCheckedTick) * Frequency / 1000 +
+        (TVPWaveClockTickCount() - LastCheckedTick) * Frequency / 1000 +
         LastCheckedDecodePos;
 
     return (tjs_int)((LabelEventQueue[0].Offset - (tjs_int32)decodepos) * 1000 /
@@ -3511,8 +3530,11 @@ void tTJSNI_WaveSoundBuffer::Play() {
     // No BufferCS/L2BufferCS lock crosses this JSPI suspension. The async
     // continuations fill and start the device using short native critical
     // sections, then resume this original TJS call frame.
-    TVPWaitWaveSoundContinuation(
-        reinterpret_cast<uintptr_t>(context.get()));
+    {
+        TVPWebJspiSuspendScope suspendScope;
+        TVPWaitWaveSoundContinuation(
+            reinterpret_cast<uintptr_t>(context.get()));
+    }
     if(AsyncPlayContext == context) {
         AsyncStartPending = false;
         AsyncPlayContext.reset();
@@ -3780,8 +3802,11 @@ void tTJSNI_WaveSoundBuffer::Open(const ttstr &storagename) {
     };
     tKeepAliveGuard keepAliveGuard{context->KeepAlive};
     context->KeepAlive = nullptr;
-    TVPWaitWaveSoundContinuation(
-        reinterpret_cast<uintptr_t>(context.get()));
+    {
+        TVPWebJspiSuspendScope suspendScope;
+        TVPWaitWaveSoundContinuation(
+            reinterpret_cast<uintptr_t>(context.get()));
+    }
     if(!context->Active)
         return;
     AsyncOpenPending = false;

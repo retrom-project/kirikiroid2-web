@@ -20,14 +20,17 @@
 #include <emscripten/html5.h>
 #include <emscripten/threading.h>
 #include <cmath>
+#include <mutex>
 
 #include "EventIntf.h"
 #include "StorageIntf.h"
 #include "StorageImpl.h"
 #include "Defer.h"
+#include "TickCount.h"
 #include "ui/MessageBox.h"
 #include "cocos2d/MainScene.h"
 #include "VirtualLazyFS.h"
+#include "WebJspiGuard.h"
 
 void TVPGetMemoryInfo(TVPMemoryInfo &m) {
     size_t heapSize = (size_t)sbrk(0);
@@ -107,6 +110,7 @@ int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
         return 0;
     }
     if (vecButtons.size() == 2) {
+        TVPWebJspiSuspendScope suspendScope;
         return web_confirm(msg.c_str(), cap.c_str());
     }
     std::vector<std::string> btnStrs;
@@ -253,22 +257,71 @@ static tjs_uint32 TVPWebMainLastTick = 0; // 主线程返回值单调护栏
 // RAF 时间戳是页面相对毫秒——锁相环统一在绝对域运行（rafT + performance.timeOrigin）。
 // double→tjs_uint32 必须经 uint64 中转：wasm 的 trunc_sat 会把超出 uint32 范围的
 // double 饱和成 0xFFFFFFFF，而引擎语义是 mod 2^32 回卷（原整数算术行为）。
-static inline double TVPWebRawNowMS() {
+//
+// 平台边界（Web JSPI 时钟补偿与输入隔离）：
+// 主线程在 VLFS 按需读 / 异步音频打开播放 / futex 等待期间经 JSPI 挂起让出
+// 事件循环；此期间通过 TVPWebJspiClock 冻结全线程可见的引擎模拟时钟（覆盖
+// TVPGetRoughTickCount32 / TVPGetTickCount / tTVPTimerThread）并累计扣除挂起
+// 时长，避免进行中的渐变与计时器恢复瞬间跳到终态；同时通过 TVPWebInputIsolator
+// 在 SDL 事件过滤边界丢弃冻结画面上的陈旧输入并保留 SDL_WINDOWEVENT 与挂起前
+// 按下键/指的正常抬起释放。硬件音频填充与视频同步时钟另走 TVPGetRealTickCount
+// / TVPGetRealRoughTickCount32，不受主线程 JSPI 冻结影响。
+static tvp::web::WebJspiClockCompensator TVPWebJspiClock;
+static tvp::web::WebJspiInputIsolator TVPWebInputIsolator;
+static std::mutex TVPWebInputIsolatorMutex;
+
+static inline int64_t TVPWebRawNowUs() {
     struct timespec ts;
     if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-        return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+        return static_cast<int64_t>(ts.tv_sec) * 1000000LL +
+            static_cast<int64_t>(ts.tv_nsec) / 1000LL;
     return 0;
+}
+
+static inline double TVPWebRawNowMS() {
+    return static_cast<double>(TVPWebRawNowUs()) / 1000.0;
+}
+
+static inline double TVPWebEngineNowMS() {
+    return TVPWebJspiClock.compensatedNowMs(TVPWebRawNowUs);
 }
 
 static inline tjs_uint32 TVPWebMSToTick32(double ms) {
     return static_cast<tjs_uint32>(static_cast<tjs_uint64>(ms));
 }
 
+extern "C" void krkr2_web_jspi_suspend_begin(void) {
+    TVPWebJspiClock.beginSuspend(TVPWebRawNowUs());
+}
+
+extern "C" void krkr2_web_jspi_suspend_end(void) {
+    TVPWebJspiClock.endSuspend(TVPWebRawNowUs());
+}
+
+extern "C" int krkr2_web_is_jspi_suspended(void) {
+    return TVPWebJspiClock.isSuspended() ? 1 : 0;
+}
+
+extern "C" int krkr2_web_filter_input_event(int kind, int64_t id) {
+    std::lock_guard<std::mutex> lock(TVPWebInputIsolatorMutex);
+    const bool suspended = TVPWebJspiClock.isSuspended();
+    return TVPWebInputIsolator.filterEvent(
+               static_cast<tvp::web::WebJspiInputIsolator::EventKind>(kind), id,
+               suspended)
+        ? 1
+        : 0;
+}
+
+extern "C" int krkr2_web_consume_cancelled_finger_up(int64_t finger_id) {
+    std::lock_guard<std::mutex> lock(TVPWebInputIsolatorMutex);
+    return TVPWebInputIsolator.consumeCancelledFingerUp(finger_id) ? 1 : 0;
+}
+
 // 每帧帧首由 TVPMainScene::update（cocos RAF 回调内）调用
 void TVPWebFrameTickUpdate() {
     // 首次调用时包裹 window.requestAnimationFrame 以捕获 vsync 对齐的
     // RAF 时间戳（emscripten/cocos 主循环每帧重新注册 RAF，下一帧起生效）
-    double t = EM_ASM_DOUBLE({
+    double rawRaf = EM_ASM_DOUBLE({
         if(!globalThis.__tvpRafWrapped) {
             globalThis.__tvpRafWrapped = 1;
             globalThis.__tvpRafT = -1;
@@ -285,8 +338,13 @@ void TVPWebFrameTickUpdate() {
             ? -1
             : globalThis.__tvpRafT + performance.timeOrigin;
     });
-    TVPWebSnapUpdRaw = TVPWebRawNowMS();
-    if(t < 0 || t == TVPWebLastRafT)
+    TVPWebSnapUpdRaw = TVPWebEngineNowMS();
+    if(rawRaf < 0)
+        return;
+    double t = rawRaf - TVPWebJspiClock.accumulatedMs();
+    if(t < 0)
+        t = 0;
+    if(t == TVPWebLastRafT)
         return;
     double prev = TVPWebLastRafT;
     TVPWebLastRafT = t;
@@ -321,14 +379,22 @@ void TVPWebFrameTickUpdate() {
     TVPWebSnapTick = pred;
 }
 
+tjs_uint64 TVPGetRealTickCount() {
+    return static_cast<tjs_uint64>(TVPWebRawNowMS());
+}
+
+tjs_uint32 TVPGetRealRoughTickCount32() {
+    return TVPWebMSToTick32(TVPWebRawNowMS());
+}
+
 tjs_uint32 TVPGetRoughTickCount32() {
-    double raw = TVPWebRawNowMS();
+    double raw = TVPWebEngineNowMS();
     if(emscripten_is_main_runtime_thread()) {
         tjs_uint32 r;
         if(TVPWebSnapTick >= 0 && raw - TVPWebSnapUpdRaw <= 50.0) {
             r = TVPWebMSToTick32(TVPWebSnapTick);
         } else {
-            // 启动期 / RAF 停摆：原始时钟
+            // 启动期 / RAF 停摆：补偿后的原始时钟
             r = TVPWebMSToTick32(raw);
         }
         // 锁相域与原始域相差 ±数 ms，切换时钳制保证主线程单调；

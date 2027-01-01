@@ -10,6 +10,7 @@
 
 #ifdef __EMSCRIPTEN__
 
+#include "WebJspiGuard.h"
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <emscripten/proxying.h>
@@ -396,7 +397,10 @@ int64_t Size(int fd) {
     double r;
     if (OnMain()) {
         r = vlfs_js_size(fd);
-        if (r < 0) r = vlfs_js_ensure_size_await(fd);
+        if (r < 0) {
+            TVPWebJspiSuspendScope suspendScope;
+            r = vlfs_js_ensure_size_await(fd);
+        }
         return (int64_t)r;
     }
     RunOnMainSync([&] { r = vlfs_js_size(fd); });
@@ -411,6 +415,7 @@ int Read(int fd, void *buf, int len) {
     if (OnMain()) {
         int n = vlfs_js_read_cached(fd, buf, len);
         if (n >= 0) return n;
+        TVPWebJspiSuspendScope suspendScope;
         return vlfs_js_read_await(fd, buf, len);
     }
     ProxiedReadReq req{ fd, buf, len, -1 };
