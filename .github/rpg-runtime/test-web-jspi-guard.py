@@ -19,9 +19,18 @@ def check_source_wiring() -> None:
             "krkr2_web_jspi_suspend_end",
             "krkr2_web_filter_input_event",
             "krkr2_web_consume_cancelled_finger_up",
+            "krkr2_web_consume_cancelled_mouse_up",
+            "krkr2_web_set_mouse_up_cancelled",
+            "krkr2_web_is_mouse_up_cancelled",
             "TVPGetRealTickCount",
             "TVPGetRealRoughTickCount32",
+            "TVPWebLastRawRaf",
             "TVPWebJspiClock.accumulatedMs()",
+        ),
+        "cpp/core/environ/cocos2d/MainScene.cpp": (
+            "web/WebJspiGuard.h",
+            "krkr2_web_is_mouse_up_cancelled",
+            "const bool hadMouseDown = _touchMoved;",
         ),
         "cpp/core/environ/web/VirtualLazyFS.cpp": (
             "WebJspiGuard.h",
@@ -45,11 +54,16 @@ def check_source_wiring() -> None:
         "platforms/web/pthread_jspi.c": (
             "krkr2_web_jspi_suspend_begin",
             "krkr2_web_jspi_suspend_end",
+            "leave_jspi_guard",
+            "jspi_guarded",
         ),
         "vcpkg/ports/cocos2dx/patch/cocos2d-x/cocos/platform/emscripten/CCGLViewImpl-emscripten.cpp": (
             "SDL_SetEventFilter(sdlJspiEventFilter",
+            "SDL_TOUCH_MOUSEID",
             "krkr2_web_filter_input_event",
             "krkr2_web_consume_cancelled_finger_up",
+            "krkr2_web_consume_cancelled_mouse_up",
+            "krkr2_web_set_mouse_up_cancelled",
             "handleTouchesCancel",
         ),
     }
@@ -128,6 +142,19 @@ static void testClockCompensation() {
     clock.endSuspend(rawUs);
     assert(!clock.isSuspended());
     assert(approx(clock.accumulatedMs(), 2647.0));
+
+    // Explicit suspended_ flag handles rawNowUs == 0 cleanly without sentinel bug.
+    WebJspiClockCompensator zeroClock;
+    int64_t zeroRawUs = 0;
+    auto zeroSample = [&]() { return zeroRawUs; };
+    zeroClock.beginSuspend(0);
+    assert(zeroClock.isSuspended());
+    zeroRawUs = 500000; // +500 ms wall clock while suspended from t=0
+    assert(approx(zeroClock.compensatedNowMs(zeroSample), 0.0));
+    zeroClock.endSuspend(zeroRawUs);
+    assert(!zeroClock.isSuspended());
+    assert(approx(zeroClock.accumulatedMs(), 500.0));
+    assert(approx(zeroClock.compensatedNowMs(zeroSample), 0.0));
 }
 
 static void testClockMultithreadMonotonicity() {
@@ -198,19 +225,34 @@ static void testInputIsolation() {
     assert(iso.filterEvent(EK::FingerDown, 0, false));
     assert(iso.filterEvent(EK::FingerUp, 0, false));
 
-    // 5. Mouse: stale click dropped; pre-stall held button release allowed;
-    //    straddling stale click UP dropped; wheel/motion dropped while suspended.
+    // 5. Mouse: stale click dropped; pre-stall held button release allowed WITH
+    //    FIFO cancel marker (so button clears without firing phantom post-stall
+    //    onClick); straddling stale click UP dropped; wheel/motion dropped while suspended.
     assert(!iso.filterEvent(EK::MouseMotion, 0, true));
     assert(!iso.filterEvent(EK::MouseWheel, 0, true));
     assert(!iso.filterEvent(EK::TextInput, 0, true));
     assert(!iso.filterEvent(EK::MouseDown, 1, true));
     assert(!iso.filterEvent(EK::MouseUp, 1, true));
+    assert(!iso.consumeCancelledMouseUp(1));
     assert(iso.filterEvent(EK::MouseDown, 1, false));  // pressed before stall
     assert(iso.filterEvent(EK::MouseUp, 1, true));     // release allowed (no stuck drag)
     assert(!iso.filterEvent(EK::MouseDown, 1, true));  // second click during stall dropped
     assert(!iso.filterEvent(EK::MouseUp, 1, false));   // straddling UP dropped
-    assert(iso.filterEvent(EK::MouseDown, 1, false));
+    assert(iso.filterEvent(EK::MouseDown, 1, false));  // legitimate post-stall click
     assert(iso.filterEvent(EK::MouseUp, 1, false));
+    // FIFO cancel marker fires once for the pre-stall release, not the post-stall click.
+    assert(iso.consumeCancelledMouseUp(1));
+    assert(!iso.consumeCancelledMouseUp(1));
+
+    // 5b. Multi-finger (2 fingers) pressed before stall and released during stall.
+    assert(iso.filterEvent(EK::FingerDown, 0, false));
+    assert(iso.filterEvent(EK::FingerDown, 1, false));
+    assert(iso.filterEvent(EK::FingerUp, 0, true));
+    assert(iso.filterEvent(EK::FingerUp, 1, true));
+    assert(iso.consumeCancelledFingerUp(0));
+    assert(iso.consumeCancelledFingerUp(1));
+    assert(!iso.consumeCancelledFingerUp(0));
+    assert(!iso.consumeCancelledFingerUp(1));
 
     // 6. Keyboard: pre-stall held key suppresses repeats during stall, allows
     //    release during stall (no stuck key), and drops newly pressed keys.

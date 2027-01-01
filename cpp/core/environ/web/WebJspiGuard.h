@@ -37,6 +37,7 @@ public:
         const uint32_t s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1U, std::memory_order_release);
         activeStartUs_.store(rawNowUs, std::memory_order_relaxed);
+        suspended_.store(true, std::memory_order_relaxed);
         seq_.store(s + 2U, std::memory_order_release);
     }
 
@@ -48,17 +49,18 @@ public:
             return;
         const int64_t startUs = activeStartUs_.load(std::memory_order_relaxed);
         const int64_t deltaUs =
-            (startUs > 0 && rawNowUs > startUs) ? (rawNowUs - startUs) : 0;
+            (rawNowUs > startUs) ? (rawNowUs - startUs) : 0;
         const uint32_t s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1U, std::memory_order_release);
         accumUs_.store(accumUs_.load(std::memory_order_relaxed) + deltaUs,
                        std::memory_order_relaxed);
         activeStartUs_.store(0, std::memory_order_relaxed);
+        suspended_.store(false, std::memory_order_relaxed);
         seq_.store(s + 2U, std::memory_order_release);
     }
 
     [[nodiscard]] bool isSuspended() const noexcept {
-        return activeStartUs_.load(std::memory_order_acquire) != 0;
+        return suspended_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] double accumulatedMs() const noexcept {
@@ -88,10 +90,10 @@ public:
             if(s1 & 1U)
                 continue;
             const int64_t accum = accumUs_.load(std::memory_order_relaxed);
+            const bool isSusp = suspended_.load(std::memory_order_relaxed);
             const int64_t activeStart =
                 activeStartUs_.load(std::memory_order_relaxed);
-            const int64_t rawUs =
-                (activeStart != 0) ? activeStart : sampleRawUs();
+            const int64_t rawUs = isSusp ? activeStart : sampleRawUs();
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t s2 = seq_.load(std::memory_order_relaxed);
             if(s1 == s2) {
@@ -108,6 +110,7 @@ private:
     std::atomic<uint32_t> seq_{0};
     std::atomic<int64_t> accumUs_{0};
     std::atomic<int64_t> activeStartUs_{0};
+    std::atomic<bool> suspended_{false};
     uint32_t depth_{0};
 };
 
@@ -155,8 +158,10 @@ public:
                 case EventKind::MouseUp:
                     if(suppressedMouseButtons_.erase(id) > 0)
                         return false;
-                    if(pressedMouseButtons_.erase(id) > 0)
+                    if(pressedMouseButtons_.erase(id) > 0) {
+                        ++cancelledMouseUpCount_[id];
                         return true;
+                    }
                     return false;
                 case EventKind::FingerDown:
                     if(pressedFingers_.count(id) == 0)
@@ -232,6 +237,18 @@ public:
         return true;
     }
 
+    // Consumes one queued cancel marker for a mouse button pressed before a
+    // JSPI stall and released during the stall, so the release clears button
+    // capture/state without emitting a phantom post-stall click.
+    bool consumeCancelledMouseUp(int64_t button) {
+        auto it = cancelledMouseUpCount_.find(button);
+        if(it == cancelledMouseUpCount_.end() || it->second == 0)
+            return false;
+        if(--it->second == 0)
+            cancelledMouseUpCount_.erase(it);
+        return true;
+    }
+
 private:
     std::unordered_set<int64_t> pressedKeys_;
     std::unordered_set<int64_t> suppressedKeys_;
@@ -240,6 +257,7 @@ private:
     std::unordered_set<int64_t> pressedFingers_;
     std::unordered_set<int64_t> suppressedFingers_;
     std::unordered_map<int64_t, uint32_t> cancelledFingerUpCount_;
+    std::unordered_map<int64_t, uint32_t> cancelledMouseUpCount_;
 };
 
 } // namespace tvp::web
@@ -254,6 +272,9 @@ void krkr2_web_jspi_suspend_end(void);
 int krkr2_web_is_jspi_suspended(void);
 int krkr2_web_filter_input_event(int kind, int64_t id);
 int krkr2_web_consume_cancelled_finger_up(int64_t finger_id);
+int krkr2_web_consume_cancelled_mouse_up(int64_t button);
+void krkr2_web_set_mouse_up_cancelled(int cancelled);
+int krkr2_web_is_mouse_up_cancelled(void);
 }
 
 class TVPWebJspiSuspendScope final {

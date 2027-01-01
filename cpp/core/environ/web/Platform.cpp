@@ -250,7 +250,8 @@ bool TVP_stat(const tjs_char *name, tTVP_stat &s) {
 static double TVPWebSnapTick = -1; // 当前帧锁相 tick（仅主线程读写）
 static double TVPWebSnapPeriod = 0; // 锁相周期估计（帧栅格间距 ms）
 static double TVPWebSnapUpdRaw = -1; // 上次锁相更新时的原始时钟（停摆检测）
-static double TVPWebLastRafT = -1; // 上一帧 RAF 时间戳
+static double TVPWebLastRafT = -1; // 上一帧补偿后的 RAF 时间戳
+static double TVPWebLastRawRaf = -1; // 上一帧原始 RAF 时间戳（防同帧重入扣两次）
 static tjs_uint32 TVPWebMainLastTick = 0; // 主线程返回值单调护栏
 
 // 注意：本机 emscripten 的 CLOCK_MONOTONIC 是 timeOrigin 绝对毫秒（~1.78e12），
@@ -269,6 +270,7 @@ static tjs_uint32 TVPWebMainLastTick = 0; // 主线程返回值单调护栏
 static tvp::web::WebJspiClockCompensator TVPWebJspiClock;
 static tvp::web::WebJspiInputIsolator TVPWebInputIsolator;
 static std::mutex TVPWebInputIsolatorMutex;
+static bool TVPWebMouseUpCancelled = false;
 
 static inline int64_t TVPWebRawNowUs() {
     struct timespec ts;
@@ -317,6 +319,19 @@ extern "C" int krkr2_web_consume_cancelled_finger_up(int64_t finger_id) {
     return TVPWebInputIsolator.consumeCancelledFingerUp(finger_id) ? 1 : 0;
 }
 
+extern "C" int krkr2_web_consume_cancelled_mouse_up(int64_t button) {
+    std::lock_guard<std::mutex> lock(TVPWebInputIsolatorMutex);
+    return TVPWebInputIsolator.consumeCancelledMouseUp(button) ? 1 : 0;
+}
+
+extern "C" void krkr2_web_set_mouse_up_cancelled(int cancelled) {
+    TVPWebMouseUpCancelled = (cancelled != 0);
+}
+
+extern "C" int krkr2_web_is_mouse_up_cancelled(void) {
+    return TVPWebMouseUpCancelled ? 1 : 0;
+}
+
 // 每帧帧首由 TVPMainScene::update（cocos RAF 回调内）调用
 void TVPWebFrameTickUpdate() {
     // 首次调用时包裹 window.requestAnimationFrame 以捕获 vsync 对齐的
@@ -339,8 +354,9 @@ void TVPWebFrameTickUpdate() {
             : globalThis.__tvpRafT + performance.timeOrigin;
     });
     TVPWebSnapUpdRaw = TVPWebEngineNowMS();
-    if(rawRaf < 0)
+    if(rawRaf < 0 || TVPWebJspiClock.isSuspended() || rawRaf == TVPWebLastRawRaf)
         return;
+    TVPWebLastRawRaf = rawRaf;
     double t = rawRaf - TVPWebJspiClock.accumulatedMs();
     if(t < 0)
         t = 0;
